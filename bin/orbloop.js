@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildTsxLaunch, buildSpawnOptions } from "./launch.js";
+import { buildTsxLaunch, buildSpawnOptions, setConsoleUtf8 } from "./launch.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(__dirname, "..");
@@ -13,6 +13,11 @@ if (!existsSync(spec.args[0])) {
   console.error("Orbloop dependencies are missing (tsx not installed). Run `npm install` in the project root and retry.");
   process.exit(1);
 }
+
+// Windows: make the console UTF-8 (65001) BEFORE the child starts, so Chinese
+// prompts are not mojibake on a legacy 936/437 code page. Best effort: a failed
+// or unavailable console must not stop the launch (argv/cwd/exit code unchanged).
+setConsoleUtf8();
 
 // Spawn node + the local tsx CLI directly: no npx, no shell:true, no cmd.exe
 // quoting, so arguments with spaces, %, &, | or quotes are passed verbatim and
