@@ -4,7 +4,12 @@ import { reportError } from "../util/error-report.js";
 // Classifies provider errors, decides fatal vs recoverable, performs context
 // rollback / exponential backoff / strategy-switch messages and persists the
 // final failure memory. Callers pass all UI/logging/persistence side effects.
+//
+// User-facing copy comes from ONE place — src/llm/error-guidance.ts — so the
+// CLI, the desktop chat bubble and the retry progress line can never describe
+// the same failure in two different ways.
 import { classifyError } from "../llm/retry.js";
+import { explainModelError, type ModelErrorContext } from "../llm/error-guidance.js";
 import { slicePairSafe } from "../llm/sanitize.js";
 
 export interface ModelRecoveryInput {
@@ -24,6 +29,8 @@ export interface ModelRecoveryInput {
   sessionId: string;
   /** Push a [RECOVERY] user message (strips dangling tool_calls first, same as repl). */
   pushRecoveryMessage: (content: string) => void;
+  /** Endpoint/model actually used, so a 404 hint can name what to change. */
+  modelContext?: ModelErrorContext;
   /** Test seam for backoff. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -41,7 +48,16 @@ export async function recoverFromModelError(input: ModelRecoveryInput): Promise<
   let recoveryAttempts = input.recoveryAttempts;
   const cls = classifyError(e);
   const errMsg = cls.message || e?.message || String(e);
-  ln(`  ${A.y}⟳ ${errMsg.slice(0, 80)}${A.r}`);
+  const guidance = explainModelError(e, input.modelContext);
+  // The full 现象/原因/下一步 block is printed once per failure streak: repeating
+  // it on every backoff attempt is noise, and the same sentence twice is a bug.
+  // Fatal kinds always get the block — they end the turn immediately, so there
+  // is nothing to repeat.
+  if (recoveryAttempts === 0 || guidance.fatal) {
+    for (const line of guidance.lines) ln(line);
+  } else {
+    ln(`  ${A.y}⟳ ${guidance.title}（第 ${recoveryAttempts + 1} 次）${A.r}`);
+  }
   input.logEvent("SYSTEM_ERROR", { code: cls.kind, message: errMsg.slice(0, 200), recoverable: cls.retryable });
 
   // ---- Error root cause analysis (via classifyError) ----
@@ -54,16 +70,13 @@ export async function recoverFromModelError(input: ModelRecoveryInput): Promise<
 
   // Auth failure → fatal, tell the user how to fix it.
   if (isAuth) {
-    ln(`  ${A.r}✕ ${rootCause}: ${errMsg.slice(0, 120)}${A.r}`);
-    ln(`  ${A.y}  Check your API key in .env, then run /switch to reconfigure${A.r}`);
-    input.errToChat(`认证失败（${rootCause}）：模型拒绝了请求（${errMsg.slice(0,120)}）。请到「设置 → API 密钥」检查密钥是否有效。`);
+    input.errToChat(guidance.chatText);
     return { action: "break", recoveryAttempts };
   }
 
   // Balance exhausted → fatal (no retry; money won't reappear during backoff).
   if (isBalance) {
-    ln(`  ${A.r}✕ ${rootCause}: ${errMsg.slice(0, 120)}${A.r}`);
-    input.errToChat(`账户余额不足：模型被拒绝调用（${errMsg.slice(0,120)}）。请到「预算仪表盘」充值后再试。`);
+    input.errToChat(guidance.chatText);
     return { action: "break", recoveryAttempts };
   }
 
@@ -73,7 +86,7 @@ export async function recoverFromModelError(input: ModelRecoveryInput): Promise<
     // Context overflow → rollback + compress.
     if (isCtx) {
       input.logEvent("LLM_INVALID_REQUEST", { kind: "context", statusCode: cls.statusCode, message: errMsg.slice(0, 200), retryable: false });
-      ln(`  ${A.y}⟳ Root cause: ${rootCause} — rollback + compress...${A.r}`);
+      ln(`  ${A.y}⟳ 上下文超出上限 — 回滚并压缩后重试...${A.r}`);
       if (input.turnCheckpoint.length > 0) {
         messages.length = 0;
         messages.push(...input.turnCheckpoint.slice(-20));
@@ -86,19 +99,19 @@ export async function recoverFromModelError(input: ModelRecoveryInput): Promise<
     // Transient (5xx/429/network) → exponential backoff 1s → 2s → 4s.
     if (isTransient) {
       const delay = 1000 * Math.pow(2, recoveryAttempts - 1);
-      ln(`  ${A.y}⟳ Root cause: ${rootCause} — retrying in ${(delay/1000).toFixed(1)}s (${recoveryAttempts}/3)${A.r}`);
+      ln(`  ${A.y}⟳ ${(delay / 1000).toFixed(1)} 秒后自动重试（第 ${recoveryAttempts}/3 次）${A.r}`);
       await (input.sleep ?? defaultSleep)(delay);
       return { action: "continue", recoveryAttempts, delayMs: delay };
     }
     // Content/format errors → inject analysis prompt to force strategy switch.
     input.logEvent("LLM_INVALID_REQUEST", { kind: cls.kind, statusCode: cls.statusCode, message: errMsg.slice(0, 200), retryable: cls.retryable });
-    ln(`  ${A.y}⟳ Root cause: ${rootCause} — switching strategy...${A.r}`);
+    ln(`  ${A.y}⟳ 换个做法重试（第 ${recoveryAttempts}/3 次）${A.r}`);
     input.pushRecoveryMessage(`[RECOVERY] Error: ${rootCause}. Failed strategies so far: ${input.failedStrategies.join(" | ")}. Analyze the root cause and use a DIFFERENT approach.`);
     return { action: "continue", recoveryAttempts, delayMs: 0 };
   }
 
   // Max recoveries → persist failure memory.
-  ln(`  ${A.r}✕ Failed after ${recoveryAttempts} recoveries: ${rootCause}${A.r}`);
+  ln(`  ${A.r}✕ 已经重试 ${recoveryAttempts} 次仍然失败${A.r}`);
   input.telemetry.recordError(rootCause);
   input.errToChat(`模型调用失败、重试后仍无效：${rootCause}（${errMsg.slice(0,160)}）。`);
   try {
