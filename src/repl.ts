@@ -1227,13 +1227,13 @@ export async function bootstrap(): Promise<EngineHandle> {
   try { const dotenv = readFileSync(".env", "utf-8"); for (const l of dotenv.split("\n")) { const m = l.match(/^\s*(\w+)\s*=\s*(.+)/); if (m && !process.env[m[1]]) process.env[m[1]] = m[2].trim(); } } catch  (e){ reportError("repl", e); }
   const apiKey2 = process.env["DEEPSEEK_API_KEY"];
   if(!apiKey2){
-    ln(`\x1b[31;1m  ✕ DEEPSEEK_API_KEY not set\x1b[0m`);
-    ln(`\x1b[2m  Set it via environment variable:\x1b[0m`);
-    ln(`\x1b[2m    macOS/Linux:  export DEEPSEEK_API_KEY=sk-your-key\x1b[0m`);
-    ln(`\x1b[2m    Windows PS:   $env:DEEPSEEK_API_KEY=\"sk-your-key\"\x1b[0m`);
-    ln(`\x1b[2m    Windows CMD:  set DEEPSEEK_API_KEY=sk-your-key\x1b[0m`);
-    ln(`\x1b[2m  Or create a .env file in the project root:\x1b[0m`);
-    ln(`\x1b[2m    DEEPSEEK_API_KEY=sk-your-key\x1b[0m\n`);
+    ln(`\x1b[31;1m  ✕ 还没设置访问密钥（API key），启动停在这里\x1b[0m`);
+    ln(`\x1b[2m  · 原因：模型调用要靠它确认身份，环境变量和 .env 里都没有\x1b[0m`);
+    ln(`\x1b[2m  · 下一步：三选一，先把 sk-你的密钥 换成你自己的密钥，设好后重新运行\x1b[0m`);
+    ln(`\x1b[2m  → PowerShell：$env:DEEPSEEK_API_KEY=\"sk-你的密钥\"\x1b[0m`);
+    ln(`\x1b[2m  → CMD：set DEEPSEEK_API_KEY=sk-你的密钥\x1b[0m`);
+    ln(`\x1b[2m  → 建 .env 写一行：DEEPSEEK_API_KEY=sk-你的密钥\x1b[0m`);
+    ln(`\x1b[2m  · .env 只对当前目录生效，别提交进 git（把 .env 写进 .gitignore）\x1b[0m\n`);
     process.exit(1);
   }
   const provs=createProviders(runtimeState.services.config);

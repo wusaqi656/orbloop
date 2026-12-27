@@ -243,6 +243,58 @@ test("a project with files never gets the first-run examples", { timeout: 180_00
   }
 });
 
+test("missing key: Chinese three-part prompt with three copyable forms, exit code stays 1", { timeout: 120_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-no-key-"));
+  try {
+    const ws = join(root, "empty-project");
+    mkdirSync(ws, { recursive: true });
+    // isolatedProcessEnv strips the host's DEEPSEEK_API_KEY; overwrite with
+    // undefined so even a developer shell with a real key hits this path.
+    const child: ChildProcess = spawnTsx([join(REPO_ROOT, "src", "repl.ts")], {
+      cwd: ws,
+      env: isolatedProcessEnv({ ORBLOOP_DATA_HOME: join(root, "data"), DEEPSEEK_API_KEY: undefined, NO_COLOR: "1" }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout?.on("data", (d: Buffer | string) => { out += String(d); });
+    child.stderr?.on("data", (d: Buffer | string) => { out += String(d); });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (c) => resolve(c));
+    });
+    const text = stripAnsi(out);
+
+    assert.equal(code, 1, `a missing key is still exit code 1\n${text}`);
+    // The English block is gone — this is the regression the user reported.
+    assert.doesNotMatch(text, /DEEPSEEK_API_KEY not set/, "no English headline");
+    assert.doesNotMatch(text, /Set it via environment variable/, "no English instructions");
+    // Same three-part shape as every other hint: what you see / 原因 / 下一步.
+    // Slice from the ✕ line: the non-TTY notice above it uses the same markers.
+    const marked = text.split(/\r?\n/).filter((l) => /^ {2}(✕|·|→)/.test(l));
+    const start = marked.findIndex((l) => l.includes("还没设置访问密钥"));
+    assert.notEqual(start, -1, `missing-key block not found in:\n${text}`);
+    const block = marked.slice(start);
+    assert.ok(block.length >= 6, `expected the full block, got:\n${block.join("\n")}`);
+    assert.match(block[0], /^ {2}✕ 还没设置访问密钥/, "the first line says the thing itself");
+    assert.doesNotMatch(block[0], /现象：/);
+    assert.ok(block.some((l) => l.startsWith("  · 原因：")), "a cause is given");
+    assert.ok(block.some((l) => l.startsWith("  · 下一步：")), "a next step is given");
+    assertFitsTerminal(block, "missing key");
+    // All three forms are present and copyable.
+    assert.ok(block.includes('  → PowerShell：$env:DEEPSEEK_API_KEY="sk-你的密钥"'), "PowerShell form");
+    assert.ok(block.includes("  → CMD：set DEEPSEEK_API_KEY=sk-你的密钥"), "CMD form");
+    assert.ok(
+      block.includes("  → 建 .env 写一行：DEEPSEEK_API_KEY=sk-你的密钥"),
+      ".env form",
+    );
+    // …and .env scope / git hygiene is spelled out.
+    assert.match(text, /\.env 只对当前目录生效/);
+    assert.match(text, /\.gitignore/);
+  } finally {
+    cleanupTempDir(root, "startup-guidance-no-key");
+  }
+});
+
 test("a dangerous workspace warns but still boots the REPL (never blocks)", { timeout: 180_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "orbloop-repl-danger-"));
   try {
