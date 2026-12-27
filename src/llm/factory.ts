@@ -17,13 +17,33 @@ function resolveEnvVar(value: string): string {
 }
 
 /**
+ * The one error that means "there is no provider that can authenticate".
+ * Exported so the startup gate can recognise exactly this failure instead of
+ * matching messages by hand (see isNoProviderError).
+ */
+export const NO_PROVIDER_MESSAGE =
+  "No LLM providers configured. Set DEEPSEEK_API_KEY or configure providers in config.";
+
+/** True only for the "no usable provider" failure thrown by resolveModel(). */
+export function isNoProviderError(error: unknown): boolean {
+  return error instanceof Error && error.message === NO_PROVIDER_MESSAGE;
+}
+
+/**
  * Create all LLM providers from config.
+ *
+ * An entry whose key does not resolve is NOT a usable provider: the OpenAI
+ * client refuses to be constructed with an empty key ("Missing credentials"),
+ * so keeping the entry would crash startup inside the constructor instead of
+ * letting the missing-provider gate speak. Skip it and let the caller see an
+ * empty map — and a map with a keyless legacy fallback is skipped the same way.
  */
 export function createProviders(config: OrbloopConfig): Map<string, LlmProvider> {
   const providers = new Map<string, LlmProvider>();
 
   for (const pc of config.providers) {
     const apiKey = resolveEnvVar(pc.apiKey);
+    if (!apiKey) continue;
 
     switch (pc.type) {
       case "openai":
@@ -53,16 +73,20 @@ export function createProviders(config: OrbloopConfig): Map<string, LlmProvider>
     }
   }
 
-  // Legacy: if no providers configured, auto-convert from model config
+  // Legacy: if no providers configured, auto-convert from model config.
+  // Same usability rule as above: without a key there is nothing to call, so
+  // the map stays empty and resolveModel() reports NO_PROVIDER_MESSAGE.
   if (providers.size === 0) {
     const apiKey = process.env[config.model.apiKeyEnv] ?? "";
-    const legacyProvider = new OpenAiProvider({
-      name: config.model.provider,
-      apiKey,
-      baseUrl: config.model.apiEndpoint,
-      models: [config.model.model],
-    });
-    providers.set(config.model.provider, legacyProvider);
+    if (apiKey) {
+      const legacyProvider = new OpenAiProvider({
+        name: config.model.provider,
+        apiKey,
+        baseUrl: config.model.apiEndpoint,
+        models: [config.model.model],
+      });
+      providers.set(config.model.provider, legacyProvider);
+    }
   }
 
   return providers;
@@ -102,7 +126,7 @@ export function resolveModel(
   // Fallback to first available provider
   const firstProvider = providers.values().next().value as LlmProvider | undefined;
   if (!firstProvider) {
-    throw new Error("No LLM providers configured. Set DEEPSEEK_API_KEY or configure providers in config.");
+    throw new Error(NO_PROVIDER_MESSAGE);
   }
 
   return {

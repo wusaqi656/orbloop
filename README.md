@@ -63,9 +63,9 @@ CLI-native AI agent with full terminal integration. Built with TypeScript, runs 
 - **桌面边界**：桌面 server 只绑定 `127.0.0.1` 并要求每次启动的随机 token；Electron 无远程内容、无 Node integration。页面内容只来自本地 engine 子进程。
 - **不要在公开 Issue/PR 中粘贴** API key、`.env`、真实 transcript、会话目录或含个人路径的截图；提交前用 `git diff --cached` 自查。完整报告范围见 [SECURITY.md](SECURITY.md)。
 
-**Current release: v1.25.9 — 运行时引导说人话.** 启动不再只打 banner 就进提示符：非 engine 模式固定多打一行 `当前工作区：<绝对路径>`（工作区就是启动目录，这一行把它说破）；目录是盘符根、`C:\Windows`、`C:\Program Files`、家目录本身或 `node_modules` 内时给出「先说看到什么 → 原因 → 下一步命令」，但**不拦启动**；stdin 不是真终端时说明「输入不会回显」，给出换 PowerShell 窗口重跑的命令；全新会话 + 空目录只提示一次可照抄的示例问法。模型调用失败也不再直接抛原文：402 余额不足、401/403 密钥无效、404 找不到模型（附当前模型名与接口地址）、429 限流（照抄 retry-after 秒数，并说清等完做什么）、域名解析失败 / 连接被拒绝 / 超时三种分开说、返回不是合法 JSON（提示多半不是 OpenAI 兼容接口）都会翻成「看到什么 / 原因 / 下一步」，原始错误留在缩进行；Windows 启动器先 `chcp 65001` 再拉起子进程，旧代码页窗口里不再乱码。详见 [CHANGELOG.md](CHANGELOG.md)。
+**Current release: v1.25.10 — 缺服务商那道启动门真的到得了.** 1.25.9 写好的中文三段提示（「还没有可用的模型服务商」）之前在 CLI 里永远看不到：`providers` 为空时 `createProviders()` 会用 legacy `model` 段补一个服务商，补出来的密钥为空时 OpenAI 客户端又在**构造时**抛英文 `Missing credentials`，异常发生在门之前。本版把「密钥解析不出来」的项（含 legacy 兜底）判为不可用，让 `resolveModel()` 自己抛「没有可用服务商」，启动门只捕获这一个错误并打印中文提示、退出码 `1`；`providers: []` 配 `DEEPSEEK_API_KEY` 等**今天能启动的配置一律照旧**。顺带修两处文案：缺密钥提示的「三选一」对应四项（PowerShell / CMD / setx / .env）改为「四选一」；缺服务商提示不再无条件 `notepad .orbloop\config.yaml`（文件不存在时保存会得到一个空配置、覆盖掉可用默认值），改为存在才打开、不存在则打印可直接粘贴的最小 `providers` 项并说明存到哪个路径。详见 [CHANGELOG.md](CHANGELOG.md)。
 
-**Previous release: v1.25.8 — 定位标语 + 隐私数据流对照表**（banner 的定位行不再自称 `The Agent OS`，改为 `a local-first coding agent for your terminal`；[Privacy & data flow](#privacy--data-flow) 开头新增一张逐条对应代码的对照表；同时修掉 Windows 上退出时的 libuv 断言 `0xC0000409`）。
+**Previous release: v1.25.9 — 运行时引导说人话**（启动不再只打 banner 就进提示符：非 engine 模式固定多打一行 `当前工作区：<绝对路径>`；危险目录给出「先说看到什么 → 原因 → 下一步命令」但**不拦启动**；stdin 不是真终端时说明「输入不会回显」并给出重跑命令；全新会话 + 空目录只提示一次可照抄的示例问法；模型调用失败翻成 402/401/404/429/DNS/拒绝/超时/非 JSON 三段话，原始错误留在缩进行；Windows 启动器先 `chcp 65001` 再拉起子进程）。
 
 **从这里开始：** [安全边界（先读）](#安全边界先读--security-boundary--read-first) · [隐私与数据流](#privacy--data-flow) · [非生产推荐清单](#非生产推荐--experimental-not-production-recommended) · [Quick Start](#quick-start) · [内置工具](#built-in-tools) · [权限模式](#permission-modes--local-config-ui) · [Testing / 维护者](#testing-ci--observability) · [参与贡献](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -77,7 +77,7 @@ CLI-native AI agent with full terminal integration. Built with TypeScript, runs 
   | |__| | | \ \| |_) | |___| |__| | |__| | |     
    \____/|_|  \_\____/|______\____/ \____/|_|     
   ═══════════════════════════════════════════════════════════════  
-  Orbloop v1.25.9 — a local-first coding agent for your terminal
+  Orbloop v1.25.10 — a local-first coding agent for your terminal
 ```
 
 ---

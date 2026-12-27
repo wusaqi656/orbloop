@@ -32,6 +32,56 @@ All notable changes to Orbloop Agent. Dates are local (Asia/Shanghai).
 
 > **v1.25.9 — 运行时引导说人话 / plain-language startup + error guidance**: the REPL now says, in Chinese and in one fixed shape (what you see → cause → next command), what a first-time user needs at the moment it matters: `当前工作区：<绝对路径>`, a warning (never a block) for dangerous workspaces, a reminder when input is not echoed because stdin is not a real terminal, and one-time example prompts for an empty project. Upstream model failures are translated the same way (402/401/404/429/DNS/refused/timeout/non-JSON) with the raw error kept on an indented line, and the Windows launcher sets the console to UTF-8 (`chcp 65001`) before starting the child. Engine mode is untouched: its stdout stays byte-for-byte JSONL.
 
+> **v1.25.10 — 缺服务商启动门可达 / the missing-provider gate is finally reachable**: 1.25.9 wrote the Chinese three-part hint for "no usable provider", but no CLI user could see it — `createProviders()` fabricated a provider from the legacy `model` block whenever `providers` was empty, and when that fabricated key was empty the OpenAI client threw `Missing credentials` (English) from its constructor before the gate. An entry whose key does not resolve is no longer a usable provider (legacy fallback included), so `resolveModel()` owns that failure; the REPL catches exactly it (`isNoProviderError()`), prints the Chinese hint and exits `1`, keeping the exception as the fallback. Nothing that boots today changes. Two copy fixes from 1.25.9 ride along: 「三选一」 counted four listed forms, and the provider hint opened `.orbloop/config.yaml` even when missing (notepad would create an empty file and wipe the working defaults) — it now only opens an existing file and otherwise prints a pasteable minimal entry.
+
+## [1.25.10] — 2026-12-27
+
+### 变更 / Changed
+
+- **「没有可用模型服务商」这道启动门现在真的到得了**（`src/llm/factory.ts` 的 `createProviders()` / `resolveModel()`、`src/repl.ts` 的 `bootstrap()`）。1.25.9 写的三段中文提示在 CLI 里永远看不到，原因有两层：①`createProviders()` 在 providers 为空时会用 legacy `model` 段补一个 provider，`services.provider` 恒为真，门本身不可达；②补出来的 provider 如果密钥为空，OpenAI 客户端在**构造时**就抛英文 `Missing credentials`，异常发生在门之前。现在两处一起改：密钥解析不出来的 providers 项不再当成可用（legacy 兜底同理），于是「没有可用服务商」变成 `resolveModel()` 自己抛的那一个错误；`bootstrap()` 只捕获这一个错误（`isNoProviderError()`），打印中文三段提示并 `exit 1`，异常本身保留作兜底、其它错误照旧抛栈。**今天能启动的用户一个都没变**：`providers: []` 且 `DEEPSEEK_API_KEY` 有值仍走 legacy 分支正常启动；`type: ollama` 这类工厂没有分支的项也仍按 legacy 兜底（本版不动）。
+- **缺服务商提示不再造出空配置文件**（`missingProviderHint()`）：原先固定给 `notepad .orbloop\config.yaml`，文件不存在时记事本会提示新建，用户保存后得到一个空配置文件，反而覆盖掉本来能用的默认值。现在先看文件是否存在：存在才给打开命令；不存在就打印一段可直接粘贴的最小 `providers` 项（含 name / baseUrl / models）并写明存到 `.orbloop\config.yaml`。模板里的 `baseUrl` 与 `src/config/defaults.ts` 的 `model.apiEndpoint` 是同一个值 `https://api.deepseek.com`（不带 `/v1`：README 的 provider 表用的是这个，余额接口也是 `{baseUrl}/user/balance`），并由测试钉住两者相等；模型名不写具体型号，改成占位「填服务商文档里的模型名」并加一句说明，避免照抄即错。
+- **缺密钥提示的计数与项数对齐**（`missingApiKeyHint()`）：`· 下一步：三选一` 改 `四选一`，与随后列出的 PowerShell / CMD / setx / .env 四项一致；临时两种（`$env:` / `set`）的时效说明保持不变。
+
+### 新文案 / New wording
+
+文件存在时：
+
+```
+  ✕ 还没有可用的模型服务商，启动停在这里
+  · 原因：密钥有了，但 providers（服务商，例如 DeepSeek）里没有一项能用
+  · 格式：一项要有 name、baseUrl、models（baseUrl 就是接口地址）
+  · 下一步：在 .orbloop\config.yaml 的 providers 里补一项再重新运行
+  → notepad .orbloop\config.yaml
+```
+
+文件不存在时：
+
+```
+  ✕ 还没有可用的模型服务商，启动停在这里
+  · 原因：密钥有了，但 providers（服务商，例如 DeepSeek）里没有一项能用
+  · 格式：一项要有 name、baseUrl、models（baseUrl 就是接口地址）
+  · 下一步：这个文件还没有，把下面这段存成 .orbloop\config.yaml 再重新运行
+  → providers:
+  →   - name: deepseek
+  →     type: openai
+  →     baseUrl: https://api.deepseek.com
+  →     apiKey: ${DEEPSEEK_API_KEY}
+  →     models: [填服务商文档里的模型名]
+  · 说明：models 里的模型名每个服务商都不同，照它文档填
+```
+
+### 验证 / Verification
+
+- 真实触发（`providers: []` + `model.apiKeyEnv: OPENAI_API_KEY` 未设置 + `DEEPSEEK_API_KEY` 已设置）：启动停在中文提示、退出码 `1`，输出里没有 `Missing credentials`、也没有 `No LLM providers configured`。
+- 回归：同一份 `providers: []` 配 `DEEPSEEK_API_KEY` 时照旧启动到 `Saved · orbloop continue`（退出码 `0`），`Coordinator: deepseek/…`。
+- 新增测试：`tests2/provider-factory.test.ts`（可用性判定 5 例）、`tests2/startup-guidance.test.ts` 的「缺服务商门真实触发」「无项目配置文件时给模板」「legacy 兜底仍启动」「四选一计数」。
+- 门槛：`npm run typecheck`、`npm test`、`npm run test:desktop`、`npm run test:coverage`、`audit:imports`、`dead:check`、`audit:catches`、`audit:any`、`audit:prod` 全绿。
+
+### 不做 / Out of scope
+
+- 不处理 `type: ollama`：工厂没有对应分支，本版仍回落 legacy（改了会动到「今天能用」的用户）。
+- 不打 tag、不 `npm publish`、不合并：由维护者确认后执行。
+
 ## [1.25.9] — 2026-12-27
 
 ### 变更 / Changed
