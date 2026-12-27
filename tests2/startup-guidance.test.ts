@@ -28,6 +28,7 @@ import { spawnTsx, REPO_ROOT } from "./helpers/tsx-spawn.js";
 import { isolatedProcessEnv } from "./helpers/isolated-env.js";
 import { cleanupTempDir } from "./helpers/test-cleanup.js";
 import { canonicalPath } from "../bin/workspace-choice.js";
+import { getDefaults } from "../src/config/defaults.js";
 import { displayWidth } from "../src/util/text-width.js";
 import {
   workspaceLine,
@@ -331,8 +332,25 @@ test("provider gate keeps the shared three-part shape; the editor is only offere
   );
   const body = missing.join("\n");
   assert.match(body, /- name: deepseek/, "a provider name is given");
-  assert.match(body, /baseUrl: https:\/\/api\.deepseek\.com/, "a baseUrl is given");
-  assert.match(body, /models: \[deepseek-v4-flash/, "models are given");
+  // The endpoint must equal the one the runtime actually uses — pinned against
+  // src/config/defaults.ts instead of a second copy of the literal.
+  const baseUrlLine = missing.find((l) => l.includes("baseUrl:"));
+  assert.ok(baseUrlLine, "a baseUrl is given");
+  assert.equal(
+    baseUrlLine.trim(),
+    `→     baseUrl: ${getDefaults().model.apiEndpoint}`,
+    "the template baseUrl is the runtime default (a /v1 suffix would 404)",
+  );
+  // No concrete model id: every provider names its models differently, so a
+  // copied id would be the next "照抄即错".
+  const modelsLine = missing.find((l) => l.includes("models:"));
+  assert.ok(modelsLine, "a models line is given");
+  assert.match(modelsLine, /填服务商文档里的模型名/, "the model name is a placeholder");
+  assert.doesNotMatch(body, /deepseek-v4-(flash|pro)/, "no hard-coded model id to copy");
+  assert.ok(
+    missing.some((l) => l.includes("照它文档填")),
+    "and a sentence explains that the model name must come from the provider's docs",
+  );
   assert.match(body, /\.orbloop\\config\.yaml/, "says where to save it");
   assertFitsTerminal(missing, "provider gate (file missing)");
 
@@ -434,8 +452,9 @@ test("no usable provider without a project config: the real CLI prints a pasteab
     assert.equal(r.code, 1, `the gate still exits 1\n${text}`);
     assert.match(text, /还没有可用的模型服务商/);
     assert.match(text, /- name: deepseek/, "a name is printed");
-    assert.match(text, /baseUrl: https:\/\/api\.deepseek\.com/, "a baseUrl is printed");
-    assert.match(text, /models: \[deepseek-v4-flash/, "models are printed");
+    assert.match(text, new RegExp(`baseUrl: ${getDefaults().model.apiEndpoint.replace(/[.\\/]/g, "\\$&")}`), "the runtime default baseUrl is printed");
+    assert.match(text, /models: \[填服务商文档里的模型名\]/, "the model name is a placeholder, not a hard-coded id");
+    assert.doesNotMatch(text, /deepseek-v4-(flash|pro)/, "no concrete model id to copy");
     assert.match(text, /\.orbloop[\\/]config\.yaml/, "and where to save it");
     assert.doesNotMatch(text, /notepad|nano /, "no editor command for a file that does not exist");
     assert.doesNotMatch(text, /Missing credentials/);

@@ -39,7 +39,7 @@ All notable changes to Orbloop Agent. Dates are local (Asia/Shanghai).
 ### 变更 / Changed
 
 - **「没有可用模型服务商」这道启动门现在真的到得了**（`src/llm/factory.ts` 的 `createProviders()` / `resolveModel()`、`src/repl.ts` 的 `bootstrap()`）。1.25.9 写的三段中文提示在 CLI 里永远看不到，原因有两层：①`createProviders()` 在 providers 为空时会用 legacy `model` 段补一个 provider，`services.provider` 恒为真，门本身不可达；②补出来的 provider 如果密钥为空，OpenAI 客户端在**构造时**就抛英文 `Missing credentials`，异常发生在门之前。现在两处一起改：密钥解析不出来的 providers 项不再当成可用（legacy 兜底同理），于是「没有可用服务商」变成 `resolveModel()` 自己抛的那一个错误；`bootstrap()` 只捕获这一个错误（`isNoProviderError()`），打印中文三段提示并 `exit 1`，异常本身保留作兜底、其它错误照旧抛栈。**今天能启动的用户一个都没变**：`providers: []` 且 `DEEPSEEK_API_KEY` 有值仍走 legacy 分支正常启动；`type: ollama` 这类工厂没有分支的项也仍按 legacy 兜底（本版不动）。
-- **缺服务商提示不再造出空配置文件**（`missingProviderHint()`）：原先固定给 `notepad .orbloop\config.yaml`，文件不存在时记事本会提示新建，用户保存后得到一个空配置文件，反而覆盖掉本来能用的默认值。现在先看文件是否存在：存在才给打开命令；不存在就打印一段可直接粘贴的最小 `providers` 项（含 name / baseUrl / models）并写明存到 `.orbloop\config.yaml`。
+- **缺服务商提示不再造出空配置文件**（`missingProviderHint()`）：原先固定给 `notepad .orbloop\config.yaml`，文件不存在时记事本会提示新建，用户保存后得到一个空配置文件，反而覆盖掉本来能用的默认值。现在先看文件是否存在：存在才给打开命令；不存在就打印一段可直接粘贴的最小 `providers` 项（含 name / baseUrl / models）并写明存到 `.orbloop\config.yaml`。模板里的 `baseUrl` 与 `src/config/defaults.ts` 的 `model.apiEndpoint` 是同一个值 `https://api.deepseek.com`（不带 `/v1`：README 的 provider 表用的是这个，余额接口也是 `{baseUrl}/user/balance`），并由测试钉住两者相等；模型名不写具体型号，改成占位「填服务商文档里的模型名」并加一句说明，避免照抄即错。
 - **缺密钥提示的计数与项数对齐**（`missingApiKeyHint()`）：`· 下一步：三选一` 改 `四选一`，与随后列出的 PowerShell / CMD / setx / .env 四项一致；临时两种（`$env:` / `set`）的时效说明保持不变。
 
 ### 新文案 / New wording
@@ -66,7 +66,8 @@ All notable changes to Orbloop Agent. Dates are local (Asia/Shanghai).
   →     type: openai
   →     baseUrl: https://api.deepseek.com
   →     apiKey: ${DEEPSEEK_API_KEY}
-  →     models: [deepseek-v4-flash, deepseek-v4-pro]
+  →     models: [填服务商文档里的模型名]
+  · 说明：models 里的模型名每个服务商都不同，照它文档填
 ```
 
 ### 验证 / Verification

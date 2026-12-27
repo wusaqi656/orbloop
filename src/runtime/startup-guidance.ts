@@ -160,9 +160,13 @@ export function missingProviderHint(
     "  → providers:",
     "  →   - name: deepseek",
     "  →     type: openai",
+    // Exactly `config.model.apiEndpoint` (src/config/defaults.ts) and the README
+    // provider table: DeepSeek's OpenAI-compatible base is the bare host, and the
+    // balance call is `{baseUrl}/user/balance`, so a `/v1` suffix would 404.
     "  →     baseUrl: https://api.deepseek.com",
     '  →     apiKey: ${DEEPSEEK_API_KEY}',
-    "  →     models: [deepseek-v4-flash, deepseek-v4-pro]",
+    "  →     models: [填服务商文档里的模型名]",
+    "  · 说明：models 里的模型名每个服务商都不同，照它文档填",
   ];
 }
 
