@@ -70,7 +70,7 @@ test("context overflow rolls back to checkpoint and compresses old tool outputs"
   assert.equal(h.input.messages[0].content, "keep");
   assert.ok(h.input.messages[1].content.length < 800 && h.input.messages[1].content.endsWith("..."));
   assert.ok(h.events.some(([t, p]) => t === "LLM_INVALID_REQUEST" && p.kind === "context"));
-  assert.ok(h.logs.some((l) => l.includes("rollback + compress")));
+  assert.ok(h.logs.some((l) => l.includes("回滚并压缩")));
 });
 
 test("message/format errors inject a strategy-switch recovery message", async () => {

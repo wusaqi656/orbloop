@@ -1,0 +1,319 @@
+// =============================================================================
+// Startup guidance (1.25.9): `当前工作区：<abs>`, the dangerous-workspace
+// warning, the non-TTY reminder and the first-run example set.
+//
+// What these tests pin down:
+//   * the workspace line is printed exactly once, with the canonical absolute
+//     path, and it never appears in engine mode (see engine-stdout-purity);
+//   * a dangerous workspace WARNS without blocking — the REPL still boots and
+//     saves the session, and the hint ends with a command to retype;
+//   * the cd line is a template whose <…> is explained, never a made-up path;
+//   * dangerous-dir classification reuses checkWorkspaceChoice() instead of a
+//     second rule set (home/root/system + node_modules);
+//   * the non-TTY reminder is printed when stdin is a pipe, and says what is
+//     actually missing (the echo), not that Enter is dropped;
+//   * the empty-project example set appears only on the FIRST session in an
+//     empty directory, and never on the second start;
+//   * every line fits 80 terminal columns and one condition keeps one wording.
+// =============================================================================
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, parse } from "node:path";
+
+import { spawnTsx, REPO_ROOT } from "./helpers/tsx-spawn.js";
+import { isolatedProcessEnv } from "./helpers/isolated-env.js";
+import { cleanupTempDir } from "./helpers/test-cleanup.js";
+import { canonicalPath } from "../bin/workspace-choice.js";
+import { displayWidth } from "../src/util/text-width.js";
+import {
+  workspaceLine,
+  workspaceDangerHint,
+  nonInteractiveTerminalNotice,
+  emptyProjectHint,
+  isFirstWorkspaceSession,
+  workspaceCdExample,
+} from "../src/runtime/startup-guidance.js";
+
+const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+const MAX_COLUMNS = 80;
+
+/** Every guidance line must fit a plain 80-column console. */
+function assertFitsTerminal(lines: string[], label: string): void {
+  const tooWide = lines.filter((l) => displayWidth(l) > MAX_COLUMNS);
+  assert.deepEqual(
+    tooWide.map((l) => `${displayWidth(l)} cols: ${l}`),
+    [],
+    `${label}: every line must be ≤ ${MAX_COLUMNS} columns`,
+  );
+}
+
+interface ReplRun {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** Run the human REPL with stdin already closed (piped, i.e. not a TTY). */
+async function runReplOnce(workspace: string, dataHome: string, timeoutMs = 120_000): Promise<ReplRun> {
+  const child: ChildProcess = spawnTsx([join(REPO_ROOT, "src", "repl.ts")], {
+    cwd: workspace,
+    env: isolatedProcessEnv({
+      ORBLOOP_DATA_HOME: dataHome,
+      DEEPSEEK_API_KEY: "sk-test-startup-guidance-not-a-real-key",
+      NO_COLOR: "1",
+    }),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (d: Buffer | string) => { stdout += String(d); });
+  child.stderr?.on("data", (d: Buffer | string) => { stderr += String(d); });
+  // Close stdin immediately: like `echo "" | orbloop`, the REPL must reach EOF,
+  // save the session and exit on its own (that is how "startup finished" is
+  // proven, instead of killing the child mid-boot).
+  try { child.stdin?.end(); } catch { /* already closed */ }
+  const code = await new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      reject(new Error(`REPL did not exit in ${timeoutMs}ms\nSTDOUT:\n${stdout.slice(-2000)}\nSTDERR:\n${stderr.slice(-2000)}`));
+    }, timeoutMs);
+    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+    child.on("close", (c) => { clearTimeout(timer); resolve(c); });
+  });
+  return { code, stdout, stderr };
+}
+
+function makeWorkspace(root: string, name: string): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  // Disable auto-learn so the exit path makes no model call; `.orbloop` is
+  // skipped by the project indexer, so the directory still counts as empty.
+  mkdirSync(join(dir, ".orbloop"), { recursive: true });
+  writeFileSync(
+    join(dir, ".orbloop", "config.yaml"),
+    "version: 1\nrecipes:\n  autoLearn: false\n  sessionAutoLearn: false\n",
+    "utf-8",
+  );
+  return dir;
+}
+
+test("workspace line is `当前工作区：<canonical absolute path>`", () => {
+  const line = workspaceLine(".");
+  assert.equal(line, `当前工作区：${canonicalPath(".")}`);
+  assert.match(line, /^当前工作区：([A-Za-z]:[\\/]|\/)/, "must be an absolute path");
+});
+
+test("dangerous workspaces warn (system/home/root/node_modules) but keep an exit", () => {
+  const cases: Array<[string, RegExp]> = [];
+  if (process.platform === "win32") {
+    cases.push([parse(process.cwd()).root, /磁盘的根目录/]);
+    cases.push(["C:\\Windows", /系统目录/]);
+    if (existsSync("C:\\Program Files")) cases.push(["C:\\Program Files", /系统目录/]);
+  } else {
+    cases.push(["/", /磁盘的根目录/]);
+    cases.push(["/etc", /系统目录/]);
+  }
+  cases.push([homedir(), /家目录/]);
+
+  for (const [dir, expected] of cases) {
+    const lines = workspaceDangerHint(dir);
+    assert.ok(lines.length > 0, `${dir} must be warned about`);
+    assert.match(lines.join("\n"), expected);
+    assert.ok(lines.some((l) => l.includes("→ orbloop")), `${dir}: must offer a way forward`);
+    assertFitsTerminal(lines, dir);
+  }
+});
+
+test("a node_modules workspace warns without invoking the system-dir rule", () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-ws-nm-"));
+  try {
+    const nested = join(root, "proj", "node_modules", "left-pad");
+    mkdirSync(nested, { recursive: true });
+    const lines = workspaceDangerHint(nested);
+    assert.ok(lines.length > 0, "node_modules must be warned about");
+    assert.match(lines.join("\n"), /node_modules/);
+    assert.ok(lines.some((l) => l.includes("→ orbloop")));
+  } finally {
+    cleanupTempDir(root, "startup-guidance-node-modules");
+  }
+});
+
+test("an ordinary project directory prints only the workspace line", () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-ws-ok-"));
+  try {
+    const ws = makeWorkspace(root, "proj");
+    assert.deepEqual(workspaceDangerHint(ws), []);
+    // A directory that does not exist is not "dangerous" — it is just absent,
+    // and checkWorkspaceChoice() already reports that differently.
+    assert.deepEqual(workspaceDangerHint(join(ws, "not-created-yet")), []);
+  } finally {
+    cleanupTempDir(root, "startup-guidance-safe");
+  }
+});
+
+test("per-condition wording exists once and fits 80 columns", () => {
+  const blocks = [
+    workspaceDangerHint(process.platform === "win32" ? "C:\\Windows" : "/etc"),
+    workspaceDangerHint(homedir()),
+    nonInteractiveTerminalNotice(),
+    emptyProjectHint(),
+  ];
+  for (const block of blocks) {
+    assert.ok(block.length > 0);
+    assertFitsTerminal(block, "guidance block");
+    // No "现象：" label: the first line says the thing itself.
+    assert.doesNotMatch(block[0], /现象：/, `first line must not be labelled: ${block[0]}`);
+  }
+  // One opening line per condition — no two conditions share the same copy.
+  const phenomena = blocks.map((b) => b[0]);
+  assert.equal(new Set(phenomena).size, phenomena.length, "each condition keeps its own single wording");
+  // The non-TTY notice says what is actually missing (the echo), and does not
+  // claim that Enter never reaches the process — a pipe is still read.
+  const notice = nonInteractiveTerminalNotice();
+  assert.match(notice[0], /不会回显/);
+  assert.match(notice.join("\n"), /不转发按键|管道|后台任务/);
+  assert.doesNotMatch(notice.join("\n"), /回车也送不出去/, "stdin is still read; only the echo is missing");
+  // The cd line is a template: the placeholder must be spelled out as such and
+  // explained next to it, because a made-up path would fail when pasted.
+  assert.match(workspaceCdExample(), /^cd <换成你自己的项目目录>$/, "no silent placeholder path");
+  const danger = workspaceDangerHint(process.platform === "win32" ? "C:\\Windows" : "/etc");
+  const step = danger.find((l) => l.startsWith("  · 下一步："));
+  assert.ok(step, "a next step is given");
+  assert.match(step, /尖括号里的内容换成你的项目目录/, "the placeholder is explained in the next step");
+  assert.ok(danger.includes(`  → ${workspaceCdExample()}`), "the explained template is the line printed");
+});
+
+test("empty-project hint is suppressed once the workspace has a session", () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-first-run-"));
+  try {
+    const ws = makeWorkspace(root, "proj");
+    const sessionsDir = join(root, "data", "sessions");
+    assert.equal(isFirstWorkspaceSession(sessionsDir, ws, "current"), true, "no sessions dir yet → first run");
+    const other = join(sessionsDir, "other-session");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "meta.json"), JSON.stringify({ sessionId: "other-session", workDir: join(root, "elsewhere") }), "utf-8");
+    assert.equal(isFirstWorkspaceSession(sessionsDir, ws, "current"), true, "another workspace's session does not count");
+    writeFileSync(join(other, "meta.json"), JSON.stringify({ sessionId: "other-session", workDir: ws }), "utf-8");
+    assert.equal(isFirstWorkspaceSession(sessionsDir, ws, "current"), false, "a prior session in THIS workspace suppresses the hint");
+    assert.equal(isFirstWorkspaceSession(sessionsDir, ws, "other-session"), true, "the current session is excluded from the check");
+  } finally {
+    cleanupTempDir(root, "startup-guidance-first-run");
+  }
+});
+
+test("REPL start prints workspace + non-TTY notice and the examples only on first run", { timeout: 240_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-repl-guidance-"));
+  const dataHome = join(root, "data");
+  try {
+    const ws = makeWorkspace(root, "empty-project");
+    const first = await runReplOnce(ws, dataHome);
+    const firstOut = stripAnsi(first.stdout);
+    assert.equal(first.code, 0, `REPL must exit cleanly\nSTDOUT:\n${first.stdout}\nSTDERR:\n${first.stderr}`);
+
+    const wsLines = firstOut.split(/\r?\n/).filter((l) => l.startsWith("当前工作区："));
+    assert.deepEqual(wsLines, [`当前工作区：${canonicalPath(ws)}`], "exactly one workspace line with the absolute path");
+
+    assert.match(firstOut, /不是真终端/, "stdin is a pipe → the non-TTY reminder must be printed");
+    assert.match(firstOut, /这个目录还没有项目文件/, "an empty project gets the first-run examples");
+
+    const second = await runReplOnce(ws, dataHome);
+    const secondOut = stripAnsi(second.stdout);
+    assert.equal(second.code, 0, `second start must also exit cleanly\nSTDERR:\n${second.stderr}`);
+    assert.match(secondOut, /当前工作区：/, "the workspace line is printed on every start");
+    assert.doesNotMatch(secondOut, /这个目录还没有项目文件/, "the first-run examples must never appear twice");
+  } finally {
+    cleanupTempDir(root, "startup-guidance-repl");
+  }
+});
+
+test("a project with files never gets the first-run examples", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-repl-nonempty-"));
+  try {
+    const ws = makeWorkspace(root, "has-files");
+    writeFileSync(join(ws, "index.js"), "console.log('hi');\n", "utf-8");
+    const r = await runReplOnce(ws, join(root, "data"));
+    assert.equal(r.code, 0, `STDERR:\n${r.stderr}`);
+    assert.doesNotMatch(stripAnsi(r.stdout), /这个目录还没有项目文件/);
+  } finally {
+    cleanupTempDir(root, "startup-guidance-nonempty");
+  }
+});
+
+test("missing key: Chinese three-part prompt with three copyable forms, exit code stays 1", { timeout: 120_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-no-key-"));
+  try {
+    const ws = join(root, "empty-project");
+    mkdirSync(ws, { recursive: true });
+    // isolatedProcessEnv strips the host's DEEPSEEK_API_KEY; overwrite with
+    // undefined so even a developer shell with a real key hits this path.
+    const child: ChildProcess = spawnTsx([join(REPO_ROOT, "src", "repl.ts")], {
+      cwd: ws,
+      env: isolatedProcessEnv({ ORBLOOP_DATA_HOME: join(root, "data"), DEEPSEEK_API_KEY: undefined, NO_COLOR: "1" }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout?.on("data", (d: Buffer | string) => { out += String(d); });
+    child.stderr?.on("data", (d: Buffer | string) => { out += String(d); });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (c) => resolve(c));
+    });
+    const text = stripAnsi(out);
+
+    assert.equal(code, 1, `a missing key is still exit code 1\n${text}`);
+    // The English block is gone — this is the regression the user reported.
+    assert.doesNotMatch(text, /DEEPSEEK_API_KEY not set/, "no English headline");
+    assert.doesNotMatch(text, /Set it via environment variable/, "no English instructions");
+    // Same three-part shape as every other hint: what you see / 原因 / 下一步.
+    // Slice from the ✕ line: the non-TTY notice above it uses the same markers.
+    const marked = text.split(/\r?\n/).filter((l) => /^ {2}(✕|·|→)/.test(l));
+    const start = marked.findIndex((l) => l.includes("还没设置访问密钥"));
+    assert.notEqual(start, -1, `missing-key block not found in:\n${text}`);
+    const block = marked.slice(start);
+    assert.ok(block.length >= 6, `expected the full block, got:\n${block.join("\n")}`);
+    assert.match(block[0], /^ {2}✕ 还没设置访问密钥/, "the first line says the thing itself");
+    assert.doesNotMatch(block[0], /现象：/);
+    assert.ok(block.some((l) => l.startsWith("  · 原因：")), "a cause is given");
+    assert.ok(block.some((l) => l.startsWith("  · 下一步：")), "a next step is given");
+    assertFitsTerminal(block, "missing key");
+    // All three forms are present and copyable.
+    assert.ok(block.includes('  → PowerShell：$env:DEEPSEEK_API_KEY="sk-你的密钥"'), "PowerShell form");
+    assert.ok(block.includes("  → CMD：set DEEPSEEK_API_KEY=sk-你的密钥"), "CMD form");
+    assert.ok(
+      block.includes("  → 建 .env 写一行：DEEPSEEK_API_KEY=sk-你的密钥"),
+      ".env form",
+    );
+    // …and .env scope / git hygiene is spelled out.
+    assert.match(text, /\.env 只对当前目录生效/);
+    assert.match(text, /\.gitignore/);
+  } finally {
+    cleanupTempDir(root, "startup-guidance-no-key");
+  }
+});
+
+test("a dangerous workspace warns but still boots the REPL (never blocks)", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-repl-danger-"));
+  try {
+    // A node_modules directory is the one dangerous case that is cheap to boot
+    // in (a drive root / C:\Windows would scan the whole disk in the test).
+    const ws = join(root, "proj", "node_modules", "left-pad");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(join(ws, ".orbloop"), { recursive: true });
+    writeFileSync(join(ws, ".orbloop", "config.yaml"), "version: 1\nrecipes:\n  autoLearn: false\n  sessionAutoLearn: false\n", "utf-8");
+    const r = await runReplOnce(ws, join(root, "data"));
+    const out = stripAnsi(r.stdout);
+    assert.equal(r.code, 0, `a dangerous workspace must not stop startup\nSTDOUT:\n${r.stdout}\nSTDERR:\n${r.stderr}`);
+    const expected = workspaceDangerHint(ws);
+    assert.ok(expected.length > 0);
+    for (const line of expected) {
+      assert.ok(out.includes(line), `the REPL must print the shared wording verbatim: ${JSON.stringify(line)}`);
+    }
+    assert.match(out, /Saved · orbloop continue/, "startup continued all the way to the session save");
+  } finally {
+    cleanupTempDir(root, "startup-guidance-danger");
+  }
+});

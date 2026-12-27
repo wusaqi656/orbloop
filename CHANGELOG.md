@@ -30,7 +30,58 @@ All notable changes to Orbloop Agent. Dates are local (Asia/Shanghai).
 
 > **v1.25.8 — 标语 + 隐私说明 + 退出崩溃修复**: the banner's positioning line no longer claims to be "an OS"; it now says what the tool is — `a local-first coding agent for your terminal`. The README's Privacy & data flow section opens with a code-backed table separating what stays on the machine from what must leave it (model inference to the user's own provider, the single GitHub release GET, WeChat only when enabled). It also fixes a Windows-only crash at shutdown: `process.exit(0)` from readline's `close` handler aborted the process inside libuv (exit code `0xC0000409`) while an async stdin read was still in flight; the CLI now drains the event loop instead, and the EOF tests can no longer pass by luck.
 
+> **v1.25.9 — 运行时引导说人话 / plain-language startup + error guidance**: the REPL now says, in Chinese and in one fixed shape (what you see → cause → next command), what a first-time user needs at the moment it matters: `当前工作区：<绝对路径>`, a warning (never a block) for dangerous workspaces, a reminder when input is not echoed because stdin is not a real terminal, and one-time example prompts for an empty project. Upstream model failures are translated the same way (402/401/404/429/DNS/refused/timeout/non-JSON) with the raw error kept on an indented line, and the Windows launcher sets the console to UTF-8 (`chcp 65001`) before starting the child. Engine mode is untouched: its stdout stays byte-for-byte JSONL.
+
+## [1.25.9] — 2026-12-27
+
+### 变更 / Changed
+
+- **启动固定多一行 `当前工作区：<绝对路径>`**（`src/runtime/startup-guidance.ts` 的 `workspaceLine()`，由 `src/repl.ts` 的 `printStartupGuidance()` 在**非 engine 模式**打印）。工作区就是启动目录这条隐式约定，现在明写出来；桌面 engine 子进程一个字节都不多（见「验证」里的 purity 用例）。
+- **危险工作区提示但不拦启动**：盘符根 / `C:\Windows` / `C:\Program Files` / 家目录本身 / 任意 `node_modules` 内，打印固定结构（第一行直接说事，不带「现象：」标签）+ `· 原因` + `· 下一步`，末尾两条命令：`cd <换成你自己的项目目录>`（尖括号是占位，`下一步` 那一行明说要替换——不写死一个假路径，免得照抄必失败）和 `orbloop`。判据不另写一份：`bin/workspace-choice.js` 的 `checkWorkspaceChoice()` 现在多返回一个机器可读的 `code`（`filesystem-root` / `home-directory` / `system-directory` / `windows-directory` …），提示只负责把同一个判定翻译成人话；`node_modules` 单独由 `isInsideNodeModules()` 提供（只警告、从不拒绝）。
+- **缺密钥提示改中文**（`src/repl.ts` 的启动检查）：原先首屏是 `✕ DEEPSEEK_API_KEY not set` + `Set it via environment variable:` 四行英文，与中文首屏割裂。现在同一套三段结构：
+
+  ```
+    ✕ 还没设置访问密钥（API key），启动停在这里
+    · 原因：模型调用要靠它确认身份，环境变量和 .env 里都没有
+    · 下一步：三选一，先把 sk-你的密钥 换成你自己的密钥，设好后重新运行
+    → PowerShell：$env:DEEPSEEK_API_KEY="sk-你的密钥"
+    → CMD：set DEEPSEEK_API_KEY=sk-你的密钥
+    → 建 .env 写一行：DEEPSEEK_API_KEY=sk-你的密钥
+    · .env 只对当前目录生效，别提交进 git（把 .env 写进 .gitignore）
+  ```
+
+  退出码语义未动，仍是 `1`。
+- **非真终端提醒**：`process.stdin.isTTY` 为假时打印「输入不会回显，也没有提示符，看起来像卡住了 / 这里连的不是真终端：管道、后台任务都这样，部分编辑器面板还不转发按键 / 换一个 PowerShell 窗口重新运行」+ `orbloop`。措辞不写「回车也送不出去」——管道照样会被逐行读走，缺的是回显和提示符。只在 REPL 路径出现（`ENGINE_MODE` 直接 return）。
+- **空项目首启示例**：仅当「本工作区还没有任何历史会话」且「项目文件数为 0」时打印 3 条可照抄的问法（不依赖安装顺序的那条排第一：先「做个网页双击打开」，再 Node、再 git）。是否已经提示过**不新增任何状态/日志文件**，而是从既有会话记录（`~/.orbloop/sessions/<id>/meta.json` 的 `workDir`）反推 —— 第二次启动同一目录不再出现。
+- **错误翻译**（`src/llm/error-guidance.ts`，接进 `src/runtime/model-recovery.ts`）：402 余额不足（按设计仍不重试）、401/403 密钥无效、404 找不到模型（连带打印当前**模型名**与**接口地址**，原因写成「两项里有一个写错了」）、429 限流（`retry-after` 秒数照抄，原因说等多久、下一步说等完做什么）、域名解析失败（先查网络与代理）/ 连接被拒（地址、端口、网络策略三选一，各有各的查法）/ 超时（换网络）三种分开说、返回不是合法 JSON（提示多半不是 OpenAI 兼容接口）。每条都是「看到什么 → 原因 → 下一步 → 可复制命令」，**原始错误不吞**：留在 4 空格缩进行（超宽按终端列宽截断并加 `…`）。同一条失败只在首次出现时打整块，重试只打「n 秒后自动重试（第 n/3 次）」，避免同一句话连着出现两遍。
+- **Windows 控制台编码**（`bin/launch.js` 的 `setConsoleUtf8()`，`bin/orbloop.js` 在 spawn 之前调用）：Windows 分支先 `chcp.com 65001` 再拉起子进程，旧代码页（936/437）窗口里的中文不再是乱码。**不能加 `windowsHide`**：那会给 `chcp.com` 一个自己的隐藏控制台，改的是它自己的代码页，父窗口纹丝不动（实测：加 `windowsHide` 时子进程依旧读到 936）。非 Windows 是严格 no-op；argv 透传、退出码转发、PATH 构造逻辑一行未动。
+
+### 文案硬约束（验收口径） / Copy rules
+
+- 每条提示固定三段：先说看到什么（不加「现象：」标签）→ 原因 → 一条能照着执行的下一步命令；不出现「是否继续」式提问。需要替换的路径写成 `<换成你自己的项目目录>` 这类尖括号占位，并在同一段里说明要替换。
+- 不假设读者懂 provider / endpoint / base URL / JSON / token：必须用时在同句里解释（例：`接口地址（base URL，配置里那串网址）`、`访问密钥（API key）`、`域名服务（DNS，把网址翻成地址的服务）`）。
+- 同一件事只有一套说法：`model-recovery` 的 CLI 行与桌面聊天文本都由 `error-guidance.ts` 的同一张表生成，启动提示由 `startup-guidance.ts` 生成，测试断言 REPL 输出与模块文案**逐字相等**。
+- 中文为主，单行 ≤ 80 终端列（CJK 按 2 列算，`src/util/text-width.ts`），不堆 emoji，沿用既有 `✕` `⟳` `·` `→`。
+
+### 不做 / Out of scope
+
+- 退出码语义不动（仍是 0/1，不引入 0/1/2/3 分档）。
+- 不新增日志文件（原始错误仍写在既有 `~/.orbloop/sessions/<id>/transcript.jsonl` 与 `SYSTEM_ERROR` 事件里）。
+- 权限确认弹窗文案未改；`package.json#files` 未改；Node 版本体检未做。
+
+### 验证 / Verification
+
+- `npm run typecheck` 绿；`npm test`（legacy 15 + tests2 632）、`npm run test:desktop`（10）绿；`audit:imports` / `dead:check` / `audit:catches` / `audit:any` / `audit:prod` 全绿。
+- 新增用例与「改回去就变红」的反向验证：
+  - `tests2/bin-codepage.test.ts`（5 条）：`setConsoleUtf8()` 在 win32 只调一次 `chcp.com 65001`、非 Windows 严格不调、失败不抛；真实 936 控制台里子进程先读到 `936`（内容是 GBK，按 UTF-8 解码出 `U+FFFD`）→ 调用后读到 `65001` 且解码干净，**删掉 `chcp` 调用这条立刻红**；`bin/orbloop.js sessions` 在 936 控制台下仍 argv/exit 0 不变。
+  - `tests2/startup-guidance.test.ts`（10 条）：`当前工作区：<canonical abs>` 只有一行；危险目录（根/家目录/`C:\Windows`/`node_modules`）有提示且带 `→ orbloop`，`下一步` 明说 `cd <换成你自己的项目目录>` 的尖括号要替换；非真终端提醒说的是「不回显」而不是「回车送不出去」；缺密钥首屏必须是中文三段、三种写法齐全、`.env` 只对当前目录生效且进 `.gitignore`，且**断言首屏不再出现 `DEEPSEEK_API_KEY not set`**、退出码仍是 1；普通目录只有一行；REPL 首启打印工作区行 + 非真终端提醒 + 空项目示例，**第二次启动示例消失**；有文件的目录不打印示例；在 `node_modules` 里启动仍然跑完并保存会话（证明不拦）。把 `printEmptyProjectHint()` 的「历史会话」判定去掉，第二次启动用例立刻红；把缺密钥文案退回英文，`no English headline` 立刻红。
+  - `tests2/engine-stdout-purity.test.ts`（1 条）：真实 `src/engine.ts` 子进程的 stdout **每一行都能 `JSON.parse`**，且不含 `当前工作区：` / `  ✕ ` / `  · 原因：` 等 REPL 文案 —— 把 `printStartupGuidance()` 的 `ENGINE_MODE` 守卫去掉立刻红。
+  - `tests2/error-guidance.test.ts`（10 条）：402/401/404/429/ENOTFOUND/ECONNREFUSED/ETIMEDOUT/非 JSON/未知 全部走同一结构（第一行不带标签）；404 必含当前 base URL 与模型名；429 的 `12 秒` 同时出现在原因和下一步（有/无 `retry-after` 都是三段）；三种网络错误的现象与下一步互不相同，连接被拒不再断言「端口没开」；原文逐字保留；每行 ≤ 80 列；连跑三次重试只出现一块 `  ✕ `。把 `model-recovery.ts` 换回旧的 `⟳ <raw>` 单行输出，这一组全红。
+- 说明：真实控制台的字体/字形渲染无法在无终端环境里自动化，能自动化钉住的是「代码页确实翻到 65001、同一棵进程树的子进程随后读到 65001、离开 65001 立刻变回乱码」这条因果链。
+
 ## [1.25.8] — 2026-12-27
+
+
 
 ### 变更 / Changed
 

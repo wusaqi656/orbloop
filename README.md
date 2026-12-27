@@ -63,9 +63,9 @@ CLI-native AI agent with full terminal integration. Built with TypeScript, runs 
 - **桌面边界**：桌面 server 只绑定 `127.0.0.1` 并要求每次启动的随机 token；Electron 无远程内容、无 Node integration。页面内容只来自本地 engine 子进程。
 - **不要在公开 Issue/PR 中粘贴** API key、`.env`、真实 transcript、会话目录或含个人路径的截图；提交前用 `git diff --cached` 自查。完整报告范围见 [SECURITY.md](SECURITY.md)。
 
-**Current release: v1.25.8 — 定位标语 + 隐私数据流对照表.** banner 的定位行不再自称 `The Agent OS`，改为说明它是什么：`a local-first coding agent for your terminal`（figlet 美术字与 `═` 分隔线宽度不变，仍是 8 行 banner）。[Privacy & data flow](#privacy--data-flow) 开头新增一张逐条对应代码的对照表：什么只留本机（agent 进程与工具执行、会话/记忆/索引缓存、无账号无设备 ID），什么按设计一定出网（模型推理到你自配的 provider、按需余额查询、每次非 engine 启动一次 GitHub Releases GET、启用后的微信通道、模型调用时的 `websearch`/`webfetch`）。详见 [CHANGELOG.md](CHANGELOG.md)。
+**Current release: v1.25.9 — 运行时引导说人话.** 启动不再只打 banner 就进提示符：非 engine 模式固定多打一行 `当前工作区：<绝对路径>`（工作区就是启动目录，这一行把它说破）；目录是盘符根、`C:\Windows`、`C:\Program Files`、家目录本身或 `node_modules` 内时给出「先说看到什么 → 原因 → 下一步命令」，但**不拦启动**；stdin 不是真终端时说明「输入不会回显」，给出换 PowerShell 窗口重跑的命令；全新会话 + 空目录只提示一次可照抄的示例问法。模型调用失败也不再直接抛原文：402 余额不足、401/403 密钥无效、404 找不到模型（附当前模型名与接口地址）、429 限流（照抄 retry-after 秒数，并说清等完做什么）、域名解析失败 / 连接被拒绝 / 超时三种分开说、返回不是合法 JSON（提示多半不是 OpenAI 兼容接口）都会翻成「看到什么 / 原因 / 下一步」，原始错误留在缩进行；Windows 启动器先 `chcp 65001` 再拉起子进程，旧代码页窗口里不再乱码。详见 [CHANGELOG.md](CHANGELOG.md)。
 
-**Previous release: v1.25.7 — banner 版本号 + stdin EOF 退出修复**（banner 改读 [src/version.ts](src/version.ts) 的单一版本源，不再写死 `v1.0`；`echo "" | orbloop` 或 stdin 接空文件时 readline 的 EOF `close` 事件走与 `/exit` 相同的收尾路径（保存 transcript/会话状态、退出码 0），**正在跑的回合会先跑完再退出**，不会中途打断工具执行）。
+**Previous release: v1.25.8 — 定位标语 + 隐私数据流对照表**（banner 的定位行不再自称 `The Agent OS`，改为 `a local-first coding agent for your terminal`；[Privacy & data flow](#privacy--data-flow) 开头新增一张逐条对应代码的对照表；同时修掉 Windows 上退出时的 libuv 断言 `0xC0000409`）。
 
 **从这里开始：** [安全边界（先读）](#安全边界先读--security-boundary--read-first) · [隐私与数据流](#privacy--data-flow) · [非生产推荐清单](#非生产推荐--experimental-not-production-recommended) · [Quick Start](#quick-start) · [内置工具](#built-in-tools) · [权限模式](#permission-modes--local-config-ui) · [Testing / 维护者](#testing-ci--observability) · [参与贡献](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -77,7 +77,7 @@ CLI-native AI agent with full terminal integration. Built with TypeScript, runs 
   | |__| | | \ \| |_) | |___| |__| | |__| | |     
    \____/|_|  \_\____/|______\____/ \____/|_|     
   ═══════════════════════════════════════════════════════════════  
-  Orbloop v1.25.8 — a local-first coding agent for your terminal
+  Orbloop v1.25.9 — a local-first coding agent for your terminal
 ```
 
 ---
