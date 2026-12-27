@@ -20,7 +20,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 
@@ -34,6 +34,7 @@ import {
   workspaceDangerHint,
   nonInteractiveTerminalNotice,
   emptyProjectHint,
+  missingProviderHint,
   isFirstWorkspaceSession,
   workspaceCdExample,
 } from "../src/runtime/startup-guidance.js";
@@ -290,9 +291,36 @@ test("missing key: Chinese three-part prompt with three copyable forms, exit cod
     // …and .env scope / git hygiene is spelled out.
     assert.match(text, /\.env 只对当前目录生效/);
     assert.match(text, /\.gitignore/);
+    // Lifetime: $env: / set die with the window — say so, and give the long-lived
+    // way (setx + reopen, or .env), otherwise tomorrow looks "still broken".
+    assert.ok(block.includes("  · 这两条只对当前窗口有效，关掉窗口就没了"), "temporary lifetime stated");
+    assert.ok(
+      block.includes('  → 长期生效：setx DEEPSEEK_API_KEY "sk-你的密钥"，然后重开窗口'),
+      "long-lived setx form given",
+    );
   } finally {
     cleanupTempDir(root, "startup-guidance-no-key");
   }
+});
+
+test("provider gate: same Chinese three-part shape, English line gone from the CLI", () => {
+  const lines = missingProviderHint("win32");
+  assert.ok(lines.length >= 5, `expected the full block, got:\n${lines.join("\n")}`);
+  assert.match(lines[0], /^ {2}✕ 还没有可用的模型服务商/, "first line says the thing itself");
+  assert.doesNotMatch(lines[0], /现象：/);
+  assert.ok(lines.some((l) => l.startsWith("  · 原因：")), "a cause is given");
+  assert.ok(lines.some((l) => l.startsWith("  · 下一步：")), "a next step is given");
+  assert.ok(lines.some((l) => l.includes("name、baseUrl、models")), "the fields to fill are named");
+  assert.ok(lines.some((l) => l.startsWith("  → ") && l.includes("config.yaml")), "an editable command is given");
+  assertFitsTerminal(lines, "provider gate");
+  // Only how the file is opened differs per platform; the wording is shared.
+  assert.ok(missingProviderHint("linux").some((l) => l.endsWith("nano .orbloop/config.yaml")));
+  assert.equal(missingProviderHint("linux")[0], lines[0], "one wording for both platforms");
+  // This gate exits before any prompt, so a spawn test cannot reach it; guard the
+  // source instead: the English headline must not come back to repl.ts.
+  const replSrc = readFileSync(join(REPO_ROOT, "src", "repl.ts"), "utf8");
+  assert.equal(replSrc.includes("No LLM provider configured"), false, "repl.ts must not print the English provider gate");
+  assert.equal(replSrc.includes("DEEPSEEK_API_KEY not set"), false, "repl.ts must not print the English key gate");
 });
 
 test("a dangerous workspace warns but still boots the REPL (never blocks)", { timeout: 180_000 }, async () => {

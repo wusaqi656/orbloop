@@ -46,11 +46,14 @@ All notable changes to Orbloop Agent. Dates are local (Asia/Shanghai).
     · 下一步：三选一，先把 sk-你的密钥 换成你自己的密钥，设好后重新运行
     → PowerShell：$env:DEEPSEEK_API_KEY="sk-你的密钥"
     → CMD：set DEEPSEEK_API_KEY=sk-你的密钥
+    · 这两条只对当前窗口有效，关掉窗口就没了
+    → 长期生效：setx DEEPSEEK_API_KEY "sk-你的密钥"，然后重开窗口
     → 建 .env 写一行：DEEPSEEK_API_KEY=sk-你的密钥
     · .env 只对当前目录生效，别提交进 git（把 .env 写进 .gitignore）
   ```
 
-  退出码语义未动，仍是 `1`。
+  其中「这两条只对当前窗口有效」是补的时效说明：`$env:` 与 `set` 都随窗口消失，第二天开新窗口不该被误判成「没设置成功」；长期生效给 `setx`（写完要重开窗口）或 `.env`。退出码语义未动，仍是 `1`。
+- **缺服务商那道启动门也改中文**（同一文件、过密钥检查之后）：`✕ No LLM provider configured` 换成「还没可用的模型服务商，启动停在这里 / 密钥有了但 providers 里没有一项能用 / 一项要有 name、baseUrl、models / 在 .orbloop/config.yaml 的 providers 里补一项」，并按平台给出打开文件的命令（Windows `notepad .orbloop\config.yaml`，其它 `nano .orbloop/config.yaml`）。**只改文案**：这道门在当前实现里到不了——`resolveModel()` 在 `src/llm/factory.ts:105` 会先抛异常，调整调用顺序不在本版范围（该异常消息同样未动）。
 - **非真终端提醒**：`process.stdin.isTTY` 为假时打印「输入不会回显，也没有提示符，看起来像卡住了 / 这里连的不是真终端：管道、后台任务都这样，部分编辑器面板还不转发按键 / 换一个 PowerShell 窗口重新运行」+ `orbloop`。措辞不写「回车也送不出去」——管道照样会被逐行读走，缺的是回显和提示符。只在 REPL 路径出现（`ENGINE_MODE` 直接 return）。
 - **空项目首启示例**：仅当「本工作区还没有任何历史会话」且「项目文件数为 0」时打印 3 条可照抄的问法（不依赖安装顺序的那条排第一：先「做个网页双击打开」，再 Node、再 git）。是否已经提示过**不新增任何状态/日志文件**，而是从既有会话记录（`~/.orbloop/sessions/<id>/meta.json` 的 `workDir`）反推 —— 第二次启动同一目录不再出现。
 - **错误翻译**（`src/llm/error-guidance.ts`，接进 `src/runtime/model-recovery.ts`）：402 余额不足（按设计仍不重试）、401/403 密钥无效、404 找不到模型（连带打印当前**模型名**与**接口地址**，原因写成「两项里有一个写错了」）、429 限流（`retry-after` 秒数照抄，原因说等多久、下一步说等完做什么）、域名解析失败（先查网络与代理）/ 连接被拒（地址、端口、网络策略三选一，各有各的查法）/ 超时（换网络）三种分开说、返回不是合法 JSON（提示多半不是 OpenAI 兼容接口）。每条都是「看到什么 → 原因 → 下一步 → 可复制命令」，**原始错误不吞**：留在 4 空格缩进行（超宽按终端列宽截断并加 `…`）。同一条失败只在首次出现时打整块，重试只打「n 秒后自动重试（第 n/3 次）」，避免同一句话连着出现两遍。
@@ -74,7 +77,7 @@ All notable changes to Orbloop Agent. Dates are local (Asia/Shanghai).
 - `npm run typecheck` 绿；`npm test`（legacy 15 + tests2 632）、`npm run test:desktop`（10）绿；`audit:imports` / `dead:check` / `audit:catches` / `audit:any` / `audit:prod` 全绿。
 - 新增用例与「改回去就变红」的反向验证：
   - `tests2/bin-codepage.test.ts`（5 条）：`setConsoleUtf8()` 在 win32 只调一次 `chcp.com 65001`、非 Windows 严格不调、失败不抛；真实 936 控制台里子进程先读到 `936`（内容是 GBK，按 UTF-8 解码出 `U+FFFD`）→ 调用后读到 `65001` 且解码干净，**删掉 `chcp` 调用这条立刻红**；`bin/orbloop.js sessions` 在 936 控制台下仍 argv/exit 0 不变。
-  - `tests2/startup-guidance.test.ts`（10 条）：`当前工作区：<canonical abs>` 只有一行；危险目录（根/家目录/`C:\Windows`/`node_modules`）有提示且带 `→ orbloop`，`下一步` 明说 `cd <换成你自己的项目目录>` 的尖括号要替换；非真终端提醒说的是「不回显」而不是「回车送不出去」；缺密钥首屏必须是中文三段、三种写法齐全、`.env` 只对当前目录生效且进 `.gitignore`，且**断言首屏不再出现 `DEEPSEEK_API_KEY not set`**、退出码仍是 1；普通目录只有一行；REPL 首启打印工作区行 + 非真终端提醒 + 空项目示例，**第二次启动示例消失**；有文件的目录不打印示例；在 `node_modules` 里启动仍然跑完并保存会话（证明不拦）。把 `printEmptyProjectHint()` 的「历史会话」判定去掉，第二次启动用例立刻红；把缺密钥文案退回英文，`no English headline` 立刻红。
+  - `tests2/startup-guidance.test.ts`（11 条）：`当前工作区：<canonical abs>` 只有一行；危险目录（根/家目录/`C:\Windows`/`node_modules`）有提示且带 `→ orbloop`，`下一步` 明说 `cd <换成你自己的项目目录>` 的尖括号要替换；非真终端提醒说的是「不回显」而不是「回车送不出去」；缺密钥首屏必须是中文三段、三种写法齐全（含「只对当前窗口有效」与 `setx` 长期写法）、`.env` 只对当前目录生效且进 `.gitignore`，且**断言首屏不再出现 `DEEPSEEK_API_KEY not set`**、退出码仍是 1；缺服务商门断言中文三段、「name、baseUrl、models」齐备、两个平台只差打开命令，并用源码守卫禁止 `No LLM provider configured` 回到 `src/repl.ts`；普通目录只有一行；REPL 首启打印工作区行 + 非真终端提醒 + 空项目示例，**第二次启动示例消失**；有文件的目录不打印示例；在 `node_modules` 里启动仍然跑完并保存会话（证明不拦）。反向验证：去掉时效说明 → `temporary lifetime stated` 红；服务商门退回英文 → `first line says the thing itself` 红；把英文一行写回 `repl.ts` → `repl.ts must not print the English provider gate` 红；退掉缺密钥中文 → `no English headline` 红。
   - `tests2/engine-stdout-purity.test.ts`（1 条）：真实 `src/engine.ts` 子进程的 stdout **每一行都能 `JSON.parse`**，且不含 `当前工作区：` / `  ✕ ` / `  · 原因：` 等 REPL 文案 —— 把 `printStartupGuidance()` 的 `ENGINE_MODE` 守卫去掉立刻红。
   - `tests2/error-guidance.test.ts`（10 条）：402/401/404/429/ENOTFOUND/ECONNREFUSED/ETIMEDOUT/非 JSON/未知 全部走同一结构（第一行不带标签）；404 必含当前 base URL 与模型名；429 的 `12 秒` 同时出现在原因和下一步（有/无 `retry-after` 都是三段）；三种网络错误的现象与下一步互不相同，连接被拒不再断言「端口没开」；原文逐字保留；每行 ≤ 80 列；连跑三次重试只出现一块 `  ✕ `。把 `model-recovery.ts` 换回旧的 `⟳ <raw>` 单行输出，这一组全红。
 - 说明：真实控制台的字体/字形渲染无法在无终端环境里自动化，能自动化钉住的是「代码页确实翻到 65001、同一棵进程树的子进程随后读到 65001、离开 65001 立刻变回乱码」这条因果链。
