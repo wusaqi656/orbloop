@@ -13,7 +13,7 @@ import { hostname } from "node:os";
 import { dataPath } from "./data-home.js";
 import { randomUUID } from "node:crypto";
 import { loadConfig } from "./config/loader.js";
-import { createProviders, resolveModel } from "./llm/factory.js";
+import { isNoProviderError, resolveModel } from "./llm/factory.js";
 import { initSession } from "./session/lifecycle.js";
 import { detectCapabilities } from "./terminal/detector.js";
 import { SkillRegistry } from "./skills/registry.js";
@@ -1235,20 +1235,28 @@ export async function bootstrap(): Promise<EngineHandle> {
     ln("");
     process.exit(1);
   }
-  const provs=createProviders(runtimeState.services.config);
-  // Resolve model per agent type: Coordinator → pro, Worker → flash
-  const coordModel = resolveModel(runtimeState.services.config, "builtin:coordinator", "Coordinator");
-  const workerModel = resolveModel(runtimeState.services.config, "worker", "Worker");
-  runtimeState.services.provider=coordModel.provider;runtimeState.model=coordModel.model;
-  runtimeState.coordTemp=coordModel.temperature;runtimeState.coordMaxTok=coordModel.maxTokens;runtimeState.coordThinking=coordModel.thinking ?? "auto";
-  runtimeState.coordCtxWin = coordModel.contextWindow && coordModel.contextWindow > 0 ? coordModel.contextWindow : 0;
-  if(!runtimeState.services.provider){
+  // Resolve model per agent type: Coordinator → pro, Worker → flash.
+  // "No usable provider" (nothing in providers survived + no key for the legacy
+  // model block) is the one failure this gate claims: resolveModel() throws
+  // before any provider exists, so catch exactly that error, print the Chinese
+  // three-part hint and stop. Every other failure keeps its stack (the
+  // exception itself stays as the fallback for other callers).
+  let coordModel: ReturnType<typeof resolveModel>;
+  let workerModel: ReturnType<typeof resolveModel>;
+  try {
+    coordModel = resolveModel(runtimeState.services.config, "builtin:coordinator", "Coordinator");
+    workerModel = resolveModel(runtimeState.services.config, "worker", "Worker");
+  } catch (err) {
+    if (!isNoProviderError(err)) throw err;
     const providerHint = missingProviderHint();
     ln(`\x1b[31;1m${providerHint[0]}\x1b[0m`);
     for (const line of providerHint.slice(1)) ln(`\x1b[2m${line}\x1b[0m`);
     ln("");
     process.exit(1);
   }
+  runtimeState.services.provider=coordModel.provider;runtimeState.model=coordModel.model;
+  runtimeState.coordTemp=coordModel.temperature;runtimeState.coordMaxTok=coordModel.maxTokens;runtimeState.coordThinking=coordModel.thinking ?? "auto";
+  runtimeState.coordCtxWin = coordModel.contextWindow && coordModel.contextWindow > 0 ? coordModel.contextWindow : 0;
   const caps=detectCapabilities();const sess=initSession(runtimeState.services.config,caps,process.cwd());runtimeState.sessionId=sess.meta.sessionId;
   // ---- Multi-instance coordination (blackboard + inbox) ----
   runtimeState.instanceName = process.env["ORBLOOP_INSTANCE_NAME"] || (runtimeState.services.config as any).coordination?.name || runtimeState.sessionId.slice(0, 8);

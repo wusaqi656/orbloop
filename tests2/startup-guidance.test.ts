@@ -34,6 +34,7 @@ import {
   workspaceDangerHint,
   nonInteractiveTerminalNotice,
   emptyProjectHint,
+  missingApiKeyHint,
   missingProviderHint,
   isFirstWorkspaceSession,
   workspaceCdExample,
@@ -303,24 +304,168 @@ test("missing key: Chinese three-part prompt with three copyable forms, exit cod
   }
 });
 
-test("provider gate: same Chinese three-part shape, English line gone from the CLI", () => {
-  const lines = missingProviderHint("win32");
-  assert.ok(lines.length >= 5, `expected the full block, got:\n${lines.join("\n")}`);
-  assert.match(lines[0], /^ {2}✕ 还没有可用的模型服务商/, "first line says the thing itself");
-  assert.doesNotMatch(lines[0], /现象：/);
-  assert.ok(lines.some((l) => l.startsWith("  · 原因：")), "a cause is given");
-  assert.ok(lines.some((l) => l.startsWith("  · 下一步：")), "a next step is given");
-  assert.ok(lines.some((l) => l.includes("name、baseUrl、models")), "the fields to fill are named");
-  assert.ok(lines.some((l) => l.startsWith("  → ") && l.includes("config.yaml")), "an editable command is given");
-  assertFitsTerminal(lines, "provider gate");
+test("provider gate keeps the shared three-part shape; the editor is only offered for an existing file", () => {
+  // File exists: the platform editor command, as before.
+  const exists = missingProviderHint("win32", true);
+  assert.ok(exists.length >= 5, `expected the full block, got:\n${exists.join("\n")}`);
+  assert.match(exists[0], /^ {2}✕ 还没有可用的模型服务商/, "first line says the thing itself");
+  assert.doesNotMatch(exists[0], /现象：/);
+  assert.ok(exists.some((l) => l.startsWith("  · 原因：")), "a cause is given");
+  assert.ok(exists.some((l) => l.startsWith("  · 下一步：")), "a next step is given");
+  assert.ok(exists.some((l) => l.includes("name、baseUrl、models")), "the fields to fill are named");
+  assert.ok(exists.some((l) => l.startsWith("  → ") && l.includes("config.yaml")), "an editable command is given");
+  assertFitsTerminal(exists, "provider gate (file exists)");
   // Only how the file is opened differs per platform; the wording is shared.
-  assert.ok(missingProviderHint("linux").some((l) => l.endsWith("nano .orbloop/config.yaml")));
-  assert.equal(missingProviderHint("linux")[0], lines[0], "one wording for both platforms");
-  // This gate exits before any prompt, so a spawn test cannot reach it; guard the
-  // source instead: the English headline must not come back to repl.ts.
+  assert.ok(missingProviderHint("linux", true).some((l) => l.endsWith("nano .orbloop/config.yaml")));
+  assert.equal(missingProviderHint("linux", true)[0], exists[0], "one wording for both platforms");
+
+  // File missing: never print an editor on a file that does not exist —
+  // notepad would offer to create it, and saving that empty file would replace
+  // the (still working) defaults with an empty config. Print a pasteable
+  // minimal entry and where to save it instead.
+  const missing = missingProviderHint("win32", false);
+  assert.equal(missing[0], exists[0], "same headline");
+  assert.ok(
+    !missing.some((l) => /notepad|nano/.test(l)),
+    `no editor command for a missing file:\n${missing.join("\n")}`,
+  );
+  const body = missing.join("\n");
+  assert.match(body, /- name: deepseek/, "a provider name is given");
+  assert.match(body, /baseUrl: https:\/\/api\.deepseek\.com/, "a baseUrl is given");
+  assert.match(body, /models: \[deepseek-v4-flash/, "models are given");
+  assert.match(body, /\.orbloop\\config\.yaml/, "says where to save it");
+  assertFitsTerminal(missing, "provider gate (file missing)");
+
+  // The default decision asks the filesystem: the repo itself has .orbloop/config.yaml.
+  assert.ok(
+    missingProviderHint("win32").some((l) => l.includes("notepad")),
+    "an existing .orbloop/config.yaml keeps the editor command",
+  );
+
+  // The English headline must not come back to repl.ts.
   const replSrc = readFileSync(join(REPO_ROOT, "src", "repl.ts"), "utf8");
   assert.equal(replSrc.includes("No LLM provider configured"), false, "repl.ts must not print the English provider gate");
   assert.equal(replSrc.includes("DEEPSEEK_API_KEY not set"), false, "repl.ts must not print the English key gate");
+});
+
+test("missing key: the count in 下一步 matches the forms that are actually listed", () => {
+  const lines = missingApiKeyHint();
+  const forms = lines.filter((l) => l.startsWith("  → "));
+  assert.equal(forms.length, 4, `four forms are listed:\n${forms.join("\n")}`);
+  const step = lines.find((l) => l.startsWith("  · 下一步："));
+  assert.ok(step, "a next step is given");
+  assert.match(step, /四选一/, "the count matches the four listed forms");
+  assertFitsTerminal(lines, "missing key");
+});
+
+test("no usable provider: the real CLI prints the Chinese gate, not the English exception", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-no-provider-"));
+  try {
+    // providers: [] + a legacy key env that is NOT set: nothing can authenticate.
+    // (runReplOnce strips the host's OPENAI_API_KEY and sets DEEPSEEK_API_KEY,
+    // so the missing-key gate above is passed and this gate is the one that runs.)
+    const ws = join(root, "no-provider");
+    mkdirSync(join(ws, ".orbloop"), { recursive: true });
+    writeFileSync(
+      join(ws, ".orbloop", "config.yaml"),
+      [
+        "version: 1",
+        "providers: []",
+        "model:",
+        "  apiKeyEnv: OPENAI_API_KEY",
+        "recipes:",
+        "  autoLearn: false",
+        "  sessionAutoLearn: false",
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+    const r = await runReplOnce(ws, join(root, "data"));
+    const text = stripAnsi(r.stdout + r.stderr);
+
+    assert.equal(r.code, 1, `the gate still exits 1\n${text}`);
+    assert.match(text, /还没有可用的模型服务商/, "the Chinese gate is printed");
+    assert.match(text, /· 原因：/, "a cause is given");
+    assert.match(text, /· 下一步：/, "a next step is given");
+    assert.match(text, /(notepad|nano) \.orbloop[\\/]config\.yaml/, "the file exists → it may be opened");
+    assert.doesNotMatch(text, /Missing credentials/, "the SDK's English exception is not what the user sees");
+    assert.doesNotMatch(text, /No LLM providers configured/, "nor the factory's English headline");
+    assert.doesNotMatch(text, /Saved · orbloop continue/, "startup stopped at the gate");
+
+    const marked = text.split(/\r?\n/).filter((l) => /^ {2}(✕|·|→)/.test(l));
+    const start = marked.findIndex((l) => l.includes("还没有可用的模型服务商"));
+    assert.notEqual(start, -1, `provider-gate block not found in:\n${text}`);
+    const block = marked.slice(start);
+    assert.match(block[0], /^ {2}✕ 还没有可用的模型服务商/, "the first line says the thing itself");
+    assert.doesNotMatch(block[0], /现象：/);
+    assertFitsTerminal(block, "provider gate (real CLI)");
+  } finally {
+    cleanupTempDir(root, "startup-guidance-no-provider");
+  }
+});
+
+test("no usable provider without a project config: the real CLI prints a pasteable entry, never an editor", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-no-provider-nofile-"));
+  try {
+    // The empty providers live in the USER config, so the project file that the
+    // hint would open does not exist — notepad would only offer to create it,
+    // and saving that empty file would wipe the working defaults.
+    const ws = join(root, "no-project-config");
+    mkdirSync(ws, { recursive: true });
+    const dataHome = join(root, "data");
+    mkdirSync(dataHome, { recursive: true });
+    writeFileSync(
+      join(dataHome, "config.yaml"),
+      [
+        "version: 1",
+        "providers: []",
+        "model:",
+        "  apiKeyEnv: OPENAI_API_KEY",
+        "recipes:",
+        "  autoLearn: false",
+        "  sessionAutoLearn: false",
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+    const r = await runReplOnce(ws, dataHome);
+    const text = stripAnsi(r.stdout + r.stderr);
+
+    assert.equal(r.code, 1, `the gate still exits 1\n${text}`);
+    assert.match(text, /还没有可用的模型服务商/);
+    assert.match(text, /- name: deepseek/, "a name is printed");
+    assert.match(text, /baseUrl: https:\/\/api\.deepseek\.com/, "a baseUrl is printed");
+    assert.match(text, /models: \[deepseek-v4-flash/, "models are printed");
+    assert.match(text, /\.orbloop[\\/]config\.yaml/, "and where to save it");
+    assert.doesNotMatch(text, /notepad|nano /, "no editor command for a file that does not exist");
+    assert.doesNotMatch(text, /Missing credentials/);
+    assert.doesNotMatch(text, /No LLM providers configured/);
+  } finally {
+    cleanupTempDir(root, "startup-guidance-no-provider-nofile");
+  }
+});
+
+test("legacy fallback still boots: providers: [] with a key is unchanged", { timeout: 240_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orbloop-legacy-provider-"));
+  try {
+    const ws = join(root, "legacy-key-only");
+    mkdirSync(join(ws, ".orbloop"), { recursive: true });
+    // No providers written at all → the legacy branch converts the model block,
+    // whose key env (DEEPSEEK_API_KEY) IS set. That user must keep booting.
+    writeFileSync(
+      join(ws, ".orbloop", "config.yaml"),
+      "version: 1\nproviders: []\nrecipes:\n  autoLearn: false\n  sessionAutoLearn: false\n",
+      "utf-8",
+    );
+    const r = await runReplOnce(ws, join(root, "data"));
+    const text = stripAnsi(r.stdout + r.stderr);
+    assert.equal(r.code, 0, `a working legacy fallback must not become an error\n${text}`);
+    assert.doesNotMatch(text, /还没有可用的模型服务商/);
+    assert.match(text, /Coordinator: deepseek\//, "the legacy provider is the one in use");
+    assert.match(text, /Saved · orbloop continue/, "startup continued all the way to the session save");
+  } finally {
+    cleanupTempDir(root, "startup-guidance-legacy-provider");
+  }
 });
 
 test("a dangerous workspace warns but still boots the REPL (never blocks)", { timeout: 180_000 }, async () => {
