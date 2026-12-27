@@ -179,7 +179,7 @@ const TEMPLATES = {
     next: "先确认这台机器能上网，再核对接口地址里的域名",
     command: "/switch",
     fatal: false,
-    extra: ["  · 用了代理：先确认代理开着，或先关掉再试一次"],
+    extra: ["  · 如果用了代理：先关掉再试一次"],
   },
   refused: {
     kind: "refused",
@@ -189,7 +189,7 @@ const TEMPLATES = {
     next: "先核对接口地址和端口；和配置不符就改回来",
     command: "/switch",
     fatal: false,
-    extra: ["  · 地址和端口都对：换手机热点，或先关掉代理再试"],
+    extra: ["  · 如果地址和端口都对：那么换手机热点，或先关掉代理再试一次"],
   },
   timeout: {
     kind: "timeout",

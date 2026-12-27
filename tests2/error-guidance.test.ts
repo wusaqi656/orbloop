@@ -104,11 +104,14 @@ test("DNS failure, connection refused and timeout are three distinct explanation
   assert.equal(new Set(actions).size, 3, "each network failure gets its own next step");
   // DNS: check the network first; proxy is called out separately.
   assert.match(actions[0], /上网/);
-  assert.match(dns.lines.join("\n"), /代理/);
+  assert.ok(dns.lines.includes("  · 如果用了代理：先关掉再试一次"), "the proxy case keeps the user's 如果…：… form");
   // Refused: address/port, then the network-policy case — no "the port is shut".
   assert.match(actions[1], /地址和端口/);
   assert.doesNotMatch(refused.lines.join("\n"), /端口没开/, "a refusal is not proof that the port is closed");
-  assert.match(refused.lines.join("\n"), /换手机热点/);
+  assert.ok(
+    refused.lines.includes("  · 如果地址和端口都对：那么换手机热点，或先关掉代理再试一次"),
+    "the network-policy case keeps the user's 如果…：那么… form",
+  );
   for (const g of [dns, refused, timeout]) assertStructure(g.lines, g.kind);
 });
 

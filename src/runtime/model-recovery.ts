@@ -49,8 +49,9 @@ export async function recoverFromModelError(input: ModelRecoveryInput): Promise<
   const cls = classifyError(e);
   const errMsg = cls.message || e?.message || String(e);
   const guidance = explainModelError(e, input.modelContext);
-  // The full 现象/原因/下一步 block is printed once per failure streak: repeating
-  // it on every backoff attempt is noise, and the same sentence twice is a bug.
+  // The full explanation block (what you see / 原因 / 下一步) is printed once per
+  // failure streak: repeating it on every backoff attempt is noise, and the same
+  // sentence twice is a bug.
   // Fatal kinds always get the block — they end the turn immediately, so there
   // is nothing to repeat.
   if (recoveryAttempts === 0 || guidance.fatal) {
