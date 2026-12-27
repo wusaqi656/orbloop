@@ -105,6 +105,42 @@ export function emptyProjectHint(): string[] {
 }
 
 /**
+ * Startup gate 1: no access key at all. Says what happened, why, and exactly
+ * three copyable ways to add one — including their lifetime, because `$env:` /
+ * `set` only live in the current window and tomorrow's window would look
+ * "still broken".
+ */
+export function missingApiKeyHint(): string[] {
+  const key = "sk-你的密钥";
+  return [
+    "  ✕ 还没设置访问密钥（API key），启动停在这里",
+    "  · 原因：模型调用要靠它确认身份，环境变量和 .env 里都没有",
+    "  · 下一步：三选一，先把 sk-你的密钥 换成你自己的密钥，设好后重新运行",
+    `  → PowerShell：$env:DEEPSEEK_API_KEY="${key}"`,
+    `  → CMD：set DEEPSEEK_API_KEY=${key}`,
+    "  · 这两条只对当前窗口有效，关掉窗口就没了",
+    `  → 长期生效：setx DEEPSEEK_API_KEY "${key}"，然后重开窗口`,
+    `  → 建 .env 写一行：DEEPSEEK_API_KEY=${key}`,
+    "  · .env 只对当前目录生效，别提交进 git（把 .env 写进 .gitignore）",
+  ];
+}
+
+/**
+ * Startup gate 2: a key is present but no provider survived config parsing.
+ * Names the two fields that make a provider usable and the file to edit.
+ */
+export function missingProviderHint(platform: NodeJS.Platform = process.platform): string[] {
+  const open = platform === "win32" ? "notepad .orbloop\\config.yaml" : "nano .orbloop/config.yaml";
+  return [
+    "  ✕ 还没有可用的模型服务商，启动停在这里",
+    "  · 原因：密钥有了，但 providers（服务商，例如 DeepSeek）里没有一项能用",
+    "  · 格式：一项要有 name、baseUrl、models（baseUrl 就是接口地址）",
+    "  · 下一步：在 .orbloop/config.yaml 的 providers 里补一项再重新运行",
+    `  → ${open}`,
+  ];
+}
+
+/**
  * True when `workspace` has never run a session before — i.e. this boot is the
  * first session in this directory. Derived from the existing session records
  * (`~/.orbloop/sessions/<id>/meta.json`, scoped by workDir) so no new state file
