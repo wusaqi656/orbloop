@@ -95,33 +95,49 @@ export function isSystemWriteBlockedNormalized(target) {
  * the home directory itself and the system dirs guardWrite already hard-blocks
  * are mistakes, not workspaces — catching them HERE keeps one rule set instead
  * of a second copy in the desktop shell.
+ *
+ * The failure carries a machine-readable `code` next to the English `error`, so
+ * the CLI's startup hint can explain the SAME rule in user-facing wording
+ * without re-deriving (and drifting from) the judgement itself.
  */
 export function checkWorkspaceChoice(dir) {
   const raw = String(dir ?? "").trim();
-  if (!raw) return { ok: false, error: "empty path" };
+  if (!raw) return { ok: false, code: "empty", error: "empty path" };
   const abs = resolve(raw);
   try {
-    if (!existsSync(abs)) return { ok: false, error: `workspace does not exist: ${abs}` };
-    if (!statSync(abs).isDirectory()) return { ok: false, error: `workspace is not a directory: ${abs}` };
+    if (!existsSync(abs)) return { ok: false, code: "missing", error: `workspace does not exist: ${abs}` };
+    if (!statSync(abs).isDirectory()) return { ok: false, code: "not-directory", error: `workspace is not a directory: ${abs}` };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    return { ok: false, error: `workspace is not readable: ${abs} (${msg})` };
+    return { ok: false, code: "unreadable", error: `workspace is not readable: ${abs} (${msg})` };
   }
   const canonical = canonicalPath(abs);
   if (dirname(canonical) === canonical) {
-    return { ok: false, error: `refusing to use a filesystem root as the workspace: ${abs}` };
+    return { ok: false, code: "filesystem-root", error: `refusing to use a filesystem root as the workspace: ${abs}` };
   }
   if (sameWorkspacePath(abs, homedir())) {
-    return { ok: false, error: `refusing to use the home directory itself as the workspace: ${abs}` };
+    return { ok: false, code: "home-directory", error: `refusing to use the home directory itself as the workspace: ${abs}` };
   }
   const target = normalizeCanonicalPath(abs);
   const sys = isSystemWriteBlockedNormalized(target);
-  if (sys) return { ok: false, error: `refusing to use a ${sys} as the workspace: ${abs}` };
+  if (sys) return { ok: false, code: "system-directory", error: `refusing to use a ${sys} as the workspace: ${abs}` };
   // guardWrite only blocks System32/System under Windows, but the Windows
   // directory itself (or a subdir like Temp) is still not a project workspace.
   const noDrive = target.replace(/^[a-z]:/, "");
   if (noDrive === "/windows" || noDrive.startsWith("/windows/")) {
-    return { ok: false, error: `refusing to use a system directory (Windows) as the workspace: ${abs}` };
+    return { ok: false, code: "windows-directory", error: `refusing to use a system directory (Windows) as the workspace: ${abs}` };
   }
   return { ok: true, root: abs };
+}
+
+/**
+ * True when `dir` is a `node_modules` directory or lives inside one.
+ *
+ * Not a hard refusal in checkWorkspaceChoice (the desktop may legitimately open
+ * such a folder), but never a project workspace either: package managers delete
+ * and rewrite that tree, so the startup hint warns instead of blocking.
+ */
+export function isInsideNodeModules(dir) {
+  const parts = normalizeCanonicalPath(dir).split("/");
+  return parts.includes("node_modules");
 }

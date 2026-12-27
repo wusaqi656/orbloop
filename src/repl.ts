@@ -82,6 +82,14 @@ import { prepareTurnPrompt } from "./runtime/prompt.js";
 import { runPostTurn } from "./runtime/post-turn.js";
 import { runModelCall } from "./runtime/model-call.js";
 import { recoverFromModelError } from "./runtime/model-recovery.js";
+import { modelEndpointContext } from "./llm/error-guidance.js";
+import {
+  workspaceLine,
+  workspaceDangerHint,
+  nonInteractiveTerminalNotice,
+  emptyProjectHint,
+  isFirstWorkspaceSession,
+} from "./runtime/startup-guidance.js";
 import { runToolBatch } from "./runtime/tool-batch.js";
 import { getTurnLimits, turnLimitReason } from "./runtime/turn-limits.js";
 import { getCostLimits, costLimitReason, estimateCostUsd, rollCostDay } from "./runtime/cost.js";
@@ -920,6 +928,13 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
 	        telemetry,
 	        memoryStorage: runtimeState.services.memoryStorage,
 	        sessionId: runtimeState.sessionId,
+	        // Endpoint + model actually in use: a 404 hint must name both so the
+	        // user knows which of the two values to change.
+	        modelContext: modelEndpointContext(
+	          runtimeState.services.config,
+	          runtimeState.services.provider?.name,
+	          runtimeState.model,
+	        ),
 	        pushRecoveryMessage: (content) => safePushUserMsg(messages, content),
 	      });
 	      recoveryAttempts = recovery.recoveryAttempts;
@@ -1144,6 +1159,36 @@ export function createBashSandbox(): BashSandbox {
   return createBashSandboxFor(getSelectedWorkspace() ?? getWorkspaceRoot(), runtimeState.services.config.permissions?.dangerousCommands ?? []);
 }
 
+/**
+ * Startup guidance for the human REPL — never in engine mode: the desktop
+ * child's stdout is the JSONL protocol, so not one byte may be added there.
+ *
+ * Prints `workspace = <abs>` (one line), plus — only when it matters — the
+ * dangerous-workspace warning and the "stdin is not a real terminal" reminder.
+ * All three reuse src/runtime/startup-guidance.ts so the wording lives in one
+ * place, and none of them blocks startup: each ends with a command to retype.
+ */
+function printStartupGuidance(): void {
+  if (ENGINE_MODE) return;
+  const workspace = getSelectedWorkspace() ?? process.cwd();
+  ln(workspaceLine(workspace));
+  for (const line of workspaceDangerHint(workspace)) ln(line);
+  if (!process.stdin.isTTY) for (const line of nonInteractiveTerminalNotice()) ln(line);
+}
+
+/**
+ * First-run examples, only for a brand-new session in a directory that holds no
+ * project files. "Already shown" is derived from the existing session records
+ * (scoped by workDir), so no new state/log file is created and the hint cannot
+ * reappear on the next start in the same directory.
+ */
+function printEmptyProjectHint(): void {
+  if (ENGINE_MODE) return;
+  if (runtimeState.services.projectIndex?.fileCount !== 0) return;
+  if (!isFirstWorkspaceSession(dataPath("sessions"), process.cwd(), runtimeState.sessionId)) return;
+  for (const line of emptyProjectHint()) ln(line);
+}
+
 export async function bootstrap(): Promise<EngineHandle> {
   if (!ENGINE_MODE) {
     const figlet = await import("figlet");
@@ -1172,6 +1217,7 @@ export async function bootstrap(): Promise<EngineHandle> {
   // normal flow. Desktop always uses its cwd; there is no runtime workspace_set.
   setSelectedWorkspace(desktopWorkspaceFromCwd ? process.cwd() : (runtimeState.services.config.security?.workspaceRoot ?? getWorkspaceRoot()));
   setInjectionMode(runtimeState.services.config.security?.promptInjection ?? "tag");
+  printStartupGuidance();
   // P2: auto-learn recipes after complex tasks (default on)
   runtimeState.autoLearnEnabled = runtimeState.services.config.recipes?.autoLearn ?? true;
   runtimeState.sessionAutoLearnEnabled = runtimeState.services.config.recipes?.sessionAutoLearn ?? true;
@@ -1242,6 +1288,7 @@ export async function bootstrap(): Promise<EngineHandle> {
   sessionGcTick("startup");
   setInterval(() => sessionGcTick("interval"), Math.max(1, runtimeState.services.config.garbageCollection.sweepIntervalMinutes || 60) * 60_000).unref?.();
   runtimeState.services.projectIndexer=new ProjectIndexer(process.cwd());runtimeState.services.projectIndex=runtimeState.services.projectIndexer.scan();
+  printEmptyProjectHint();
   runtimeState.services.checkpointManager=new CheckpointManager(sess.paths.sessionDir);
 
   runtimeState.services.toolRegistry=new ToolRegistry();
