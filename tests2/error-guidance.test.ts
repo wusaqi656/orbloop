@@ -1,6 +1,6 @@
 // =============================================================================
 // Error translation (1.25.9): every upstream failure is explained as
-//   现象 (what you see) → 原因 (why) → 下一步 (one copy-pasteable command)
+//   what you see (one unlabeled line) → 原因 (why) → 下一步 (a command)
 // and the ORIGINAL error text is kept on an indented line.
 //
 // Reverse-verification contract: the raw message assertion (`原文`) and the
@@ -26,11 +26,12 @@ function netError(message: string, code: string): Error {
   return Object.assign(new Error("fetch failed"), { cause: Object.assign(new Error(message), { code }) });
 }
 
-/** Every block: phenomenon → cause → next step → command → raw original. */
+/** Every block: what you see → cause → next step → command → raw original. */
 function assertStructure(lines: string[], label: string): void {
   assert.ok(lines.length >= 5, `${label}: needs phenomenon/cause/next/command/raw`);
-  assert.match(lines[0], /现象：/, `${label}: first line states the phenomenon`);
-  assert.match(lines[1], /原因：/, `${label}: second line states the cause`);
+  assert.match(lines[1], /^  · 原因：/, `${label}: second line states the cause`);
+  assert.equal(lines[0].startsWith("  · "), false, `${label}: the first line is not a labelled field`);
+  assert.doesNotMatch(lines[0], /现象：/, `${label}: the first line says it plainly, no label`);
   assert.ok(lines.some((l) => l.startsWith("  · 下一步：")), `${label}: a next step is given`);
   assert.ok(lines.some((l) => /^  → \S/.test(l)), `${label}: a copy-pasteable command is given`);
   const raw = lines[lines.length - 1];
@@ -40,6 +41,13 @@ function assertStructure(lines: string[], label: string): void {
     [],
     `${label}: every line must be ≤ ${MAX_COLUMNS} columns`,
   );
+}
+
+/** The single `下一步` line of a block. */
+function stepOf(lines: string[]): string {
+  const steps = lines.filter((l) => l.startsWith("  · 下一步："));
+  assert.equal(steps.length, 1, `exactly one next step, got ${steps.length}`);
+  return steps[0];
 }
 
 test("402 insufficient balance: translated, marked fatal, raw text preserved", () => {
@@ -62,12 +70,20 @@ test("404 model-not-found names the configured base URL and model", () => {
   assert.match(text, /base URL/, "the term is explained where it is used");
 });
 
-test("429 rate limit copies the provider's retry-after seconds", () => {
+test("429 rate limit copies the provider's retry-after seconds into cause AND step", () => {
   const g = explainModelError(httpError(429, "rate limit", { "retry-after": "12" }), CTX);
   assert.equal(g.kind, "rate-limited");
   assert.equal(g.retryAfterSeconds, 12);
   assertStructure(g.lines, "429");
   assert.match(g.lines[1], /12 秒/, "the provider's number is quoted verbatim");
+  // Three-part structure: the wait AND what to do after it.
+  const step = stepOf(g.lines);
+  assert.match(step, /12 秒/, "the step says how long to wait");
+  assert.match(step, /再运行/, "the step says what to do once the wait is over");
+  // Without a retry-after header the same three parts still exist.
+  const noHeader = explainModelError(httpError(429, "rate limit"), CTX);
+  assertStructure(noHeader.lines, "429 without retry-after");
+  assert.match(stepOf(noHeader.lines), /等几十秒再运行/);
 });
 
 test("DNS failure, connection refused and timeout are three distinct explanations", () => {
@@ -83,6 +99,16 @@ test("DNS failure, connection refused and timeout are three distinct explanation
   assert.match(dns.lines[0], /域名解析/);
   assert.match(refused.lines[0], /连接被拒绝/);
   assert.match(timeout.lines[0], /超时/);
+  // Different causes need different actions, not one shared "check your config".
+  const actions = [dns, refused, timeout].map((g) => stepOf(g.lines));
+  assert.equal(new Set(actions).size, 3, "each network failure gets its own next step");
+  // DNS: check the network first; proxy is called out separately.
+  assert.match(actions[0], /上网/);
+  assert.match(dns.lines.join("\n"), /代理/);
+  // Refused: address/port, then the network-policy case — no "the port is shut".
+  assert.match(actions[1], /地址和端口/);
+  assert.doesNotMatch(refused.lines.join("\n"), /端口没开/, "a refusal is not proof that the port is closed");
+  assert.match(refused.lines.join("\n"), /换手机热点/);
   for (const g of [dns, refused, timeout]) assertStructure(g.lines, g.kind);
 });
 
@@ -155,7 +181,7 @@ test("recovery prints the translated block once and keeps the raw error", async 
   const r = await recoverFromModelError(input);
   assert.equal(r.action, "break", "402 is not retried");
   const text = logs.join("\n");
-  assert.match(text, /现象：/, "the failure is explained, not just echoed");
+  assert.match(text, /  ✕ 余额不足/, "the failure is explained, not just echoed");
   assert.match(text, /402 Insufficient Balance/, "the raw error stays for debugging");
   assert.ok(chats[0].includes("余额不足"), chats[0]);
 });
@@ -169,7 +195,7 @@ test("a retried failure is explained once, then only progress lines", async () =
   input.recoveryAttempts = 2;
   await recoverFromModelError(input);
 
-  const phenomena = logs.filter((l) => l.includes("现象："));
+  const phenomena = logs.filter((l) => l.startsWith("  ✕ "));
   assert.equal(phenomena.length, 1, `the same hint must not be repeated (got ${phenomena.length})`);
   assert.equal(sleeps.length, 3, "backoff still runs 1s → 2s → 4s");
   const rawLines = logs.filter((l) => l.startsWith("    upstream unavailable"));

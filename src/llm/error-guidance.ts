@@ -2,7 +2,7 @@
 // Error translation — turn a raw upstream/provider failure into the three
 // things a non-technical user can act on:
 //
-//   现象 (what you see) → 原因 (why) → 下一步 (one copy-pasteable command)
+//   what you see (one unlabeled sentence) → 原因 (why) → 下一步 (a command)
 //
 // The raw error is NEVER swallowed: it stays on an indented line underneath for
 // support/debugging. One table below is the only place each condition is worded
@@ -12,8 +12,8 @@
 // Covers: 402 insufficient balance (still not retried), 401/403 bad key,
 // 404 model not found (prints the configured base URL + model name), 429 rate
 // limit (quotes the provider's retry-after seconds), DNS failure vs connection
-// refused vs timeout (three distinct causes), and a non-JSON reply (endpoint is
-// probably not OpenAI-compatible).
+// refused vs timeout (three distinct causes and next steps), and a non-JSON
+// reply (endpoint is probably not OpenAI-compatible).
 // =============================================================================
 
 import { displayWidth } from "../util/text-width.js";
@@ -42,7 +42,7 @@ export interface ErrorGuidance {
   kind: ModelErrorKind;
   /** Short label reused by retry-progress lines ("余额不足"). */
   title: string;
-  /** Full block, ready to print: 现象 / 原因 / 下一步 / 可复制命令 / 原文. */
+  /** Full block, ready to print: what-you-see / 原因 / 下一步 / 命令 / 原文. */
   lines: string[];
   /** Same wording, flattened for the desktop chat bubble. */
   chatText: string;
@@ -138,7 +138,7 @@ const TEMPLATES = {
   balance: {
     kind: "balance",
     title: "余额不足",
-    phenomenon: "模型服务商拒绝了这次调用（HTTP 402，余额不足）",
+    phenomenon: "余额不足，这次调用没发出去（HTTP 402）",
     cause: "访问密钥（API key）背后的账户没钱了，充值前每次调用都会被拒",
     next: "到服务商后台充值，回来重新运行",
     command: "orbloop",
@@ -147,7 +147,7 @@ const TEMPLATES = {
   auth: {
     kind: "auth",
     title: "认证失败",
-    phenomenon: "模型服务商拒绝了这次调用（HTTP 401/403，认证失败）",
+    phenomenon: "认证失败，这次调用没发出去（HTTP 401/403）",
     cause: "访问密钥（API key）不对、过期，或没有这个模型的权限",
     next: "在 orbloop 里打开模型配置页，重新填密钥",
     command: "/switch",
@@ -157,42 +157,44 @@ const TEMPLATES = {
     kind: "model-not-found",
     title: "模型名对不上",
     phenomenon: "模型服务商说找不到这个模型（HTTP 404）",
-    cause: "模型名和接口地址（base URL，配置里那串网址）对不上，只能改一个",
-    next: "在 orbloop 里打开模型配置页，改模型名或接口地址",
+    cause: "模型名和接口地址（base URL，配置里那串网址）里有一个写错了",
+    next: "在 orbloop 里打开模型配置页，把写错的那一项改回来",
     command: "/switch",
     fatal: false,
   },
   "rate-limited": {
     kind: "rate-limited",
     title: "被限流",
-    phenomenon: "模型服务商限流了这次调用（HTTP 429）",
+    phenomenon: "被限流了，这次调用没发出去（HTTP 429）",
     cause: "同一把密钥短时间请求太多",
-    next: "等一会儿自动重试；还失败就隔几分钟再运行",
+    next: "等几十秒再运行；还失败就隔几分钟，或换一把密钥",
     command: "orbloop",
     fatal: false,
   },
   dns: {
     kind: "dns",
     title: "域名解析失败",
-    phenomenon: "连不上模型服务器：域名解析失败（找不到这台机器）",
-    cause: "接口地址里的域名拼错，或这台机器没有可用的网络/DNS",
-    next: "在 orbloop 里打开模型配置页，核对接口地址",
+    phenomenon: "域名解析失败：这个网址找不到对应的服务器",
+    cause: "域名拼错了，或这台机器连不上域名服务（DNS，把网址翻成地址的服务）",
+    next: "先确认这台机器能上网，再核对接口地址里的域名",
     command: "/switch",
     fatal: false,
+    extra: ["  · 用了代理：先确认代理开着，或先关掉再试一次"],
   },
   refused: {
     kind: "refused",
     title: "连接被拒绝",
-    phenomenon: "连不上模型服务器：连接被拒绝（端口没开）",
-    cause: "接口地址的端口不对，或本机代理/服务没有启动",
-    next: "在 orbloop 里打开模型配置页，核对接口地址和端口",
+    phenomenon: "连接被拒绝：请求发到了，对面没有接收",
+    cause: "接口地址或端口写错，也可能被网络策略、代理挡住了",
+    next: "先核对接口地址和端口；和配置不符就改回来",
     command: "/switch",
     fatal: false,
+    extra: ["  · 地址和端口都对：换手机热点，或先关掉代理再试"],
   },
   timeout: {
     kind: "timeout",
     title: "等待超时",
-    phenomenon: "等模型回复超时了（等到上限还没返回）",
+    phenomenon: "等待超时：到时间上限还没收到回复",
     cause: "网络太慢，或服务商在排队；不是配置写错",
     next: "重新运行一次；连续超时就换个网络",
     command: "orbloop",
@@ -201,7 +203,7 @@ const TEMPLATES = {
   "invalid-json": {
     kind: "invalid-json",
     title: "返回不是 JSON",
-    phenomenon: "模型服务器返回的不是 JSON（程序读不懂的数据格式）",
+    phenomenon: "返回的不是 JSON（程序读不懂的数据格式）",
     cause: "这个接口地址多半不是 OpenAI 兼容接口",
     next: "在 orbloop 里把接口地址改成兼容入口（通常以 /v1 结尾）",
     command: "/switch",
@@ -210,7 +212,7 @@ const TEMPLATES = {
   context: {
     kind: "context",
     title: "内容超长",
-    phenomenon: "这次请求超出了模型能一次读完的长度上限",
+    phenomenon: "这次请求超出了模型一次能读完的长度",
     cause: "对话历史和文件内容太长，模型读不完",
     next: "会自动压缩历史再试；仍失败就把任务拆小",
     command: "orbloop",
@@ -228,7 +230,7 @@ const TEMPLATES = {
   unknown: {
     kind: "unknown",
     title: "模型调用失败",
-    phenomenon: "调用模型失败了，原因见下面的原文",
+    phenomenon: "调用模型失败了，原因见下面那行原文",
     cause: "程序无法把这个错误归到已知类别",
     next: "按原文判断；不确定就重新运行一次",
     command: "orbloop",
@@ -289,26 +291,32 @@ function modelContextLines(ctx: ModelErrorContext | undefined, kind: ModelErrorK
 }
 
 /**
- * Translate a provider/network failure into the fixed 现象/原因/下一步 block.
- * Pure: pass the configured endpoint + model name so the 404 hint can name
- * exactly which two values to fix.
+ * Translate a provider/network failure into the fixed what-you-see / 原因 /
+ * 下一步 block. Pure: pass the configured endpoint + model name so the 404 hint
+ * can name exactly which two values to fix.
  */
 export function explainModelError(error: unknown, ctx: ModelErrorContext = {}): ErrorGuidance {
   const kind = pickKind(error);
   const template: Template = TEMPLATES[kind];
   const retryAfterSeconds = kind === "rate-limited" ? retryAfterOf(error) : undefined;
+  // 429 is the one case where the wait belongs in both the cause and the step:
+  // how long to wait, and what to do once that wait is over.
   const cause = retryAfterSeconds
-    ? `${template.cause}；这次要求等 ${retryAfterSeconds} 秒`
+    ? `${template.cause}；服务商要求先等 ${retryAfterSeconds} 秒`
     : template.cause;
+  const next = retryAfterSeconds
+    ? `等满 ${retryAfterSeconds} 秒再运行；还失败就隔几分钟，或换一把密钥`
+    : template.next;
   const lines = [
-    `  ✕ 现象：${template.phenomenon}`,
+    `  ✕ ${template.phenomenon}`,
     `  · 原因：${cause}`,
     ...modelContextLines(ctx, kind),
-    `  · 下一步：${template.next}`,
+    ...(template.extra ?? []),
+    `  · 下一步：${next}`,
     `  → ${template.command}`,
     `${RAW_INDENT}${oneLineRaw(error)}`,
   ];
-  const chatText = `${template.phenomenon}。${template.next}：${template.command}`;
+  const chatText = `${template.phenomenon}。${next}：${template.command}`;
   return {
     kind,
     title: template.title,

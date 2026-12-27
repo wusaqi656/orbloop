@@ -1,5 +1,5 @@
 // =============================================================================
-// Startup guidance (1.25.9): `workspace = <abs>`, the dangerous-workspace
+// Startup guidance (1.25.9): `当前工作区：<abs>`, the dangerous-workspace
 // warning, the non-TTY reminder and the first-run example set.
 //
 // What these tests pin down:
@@ -7,9 +7,11 @@
 //     path, and it never appears in engine mode (see engine-stdout-purity);
 //   * a dangerous workspace WARNS without blocking — the REPL still boots and
 //     saves the session, and the hint ends with a command to retype;
+//   * the cd line is a template whose <…> is explained, never a made-up path;
 //   * dangerous-dir classification reuses checkWorkspaceChoice() instead of a
 //     second rule set (home/root/system + node_modules);
-//   * the non-TTY reminder is printed when stdin is a pipe;
+//   * the non-TTY reminder is printed when stdin is a pipe, and says what is
+//     actually missing (the echo), not that Enter is dropped;
 //   * the empty-project example set appears only on the FIRST session in an
 //     empty directory, and never on the second start;
 //   * every line fits 80 terminal columns and one condition keeps one wording.
@@ -99,10 +101,10 @@ function makeWorkspace(root: string, name: string): string {
   return dir;
 }
 
-test("workspace line is `workspace = <canonical absolute path>`", () => {
+test("workspace line is `当前工作区：<canonical absolute path>`", () => {
   const line = workspaceLine(".");
-  assert.equal(line, `workspace = ${canonicalPath(".")}`);
-  assert.match(line, /^workspace = ([A-Za-z]:[\\/]|\/)/, "must be an absolute path");
+  assert.equal(line, `当前工作区：${canonicalPath(".")}`);
+  assert.match(line, /^当前工作区：([A-Za-z]:[\\/]|\/)/, "must be an absolute path");
 });
 
 test("dangerous workspaces warn (system/home/root/node_modules) but keep an exit", () => {
@@ -163,14 +165,26 @@ test("per-condition wording exists once and fits 80 columns", () => {
   for (const block of blocks) {
     assert.ok(block.length > 0);
     assertFitsTerminal(block, "guidance block");
+    // No "现象：" label: the first line says the thing itself.
+    assert.doesNotMatch(block[0], /现象：/, `first line must not be labelled: ${block[0]}`);
   }
-  // One phenomenon line per condition — no two conditions share the same copy.
-  const phenomena = blocks
-    .map((b) => b.find((l) => l.includes("现象：")))
-    .filter((l): l is string => !!l);
+  // One opening line per condition — no two conditions share the same copy.
+  const phenomena = blocks.map((b) => b[0]);
   assert.equal(new Set(phenomena).size, phenomena.length, "each condition keeps its own single wording");
-  // The cd example is platform-appropriate and copy-pasteable, not a placeholder.
-  assert.ok(!/[<>]/.test(workspaceCdExample()), "no shell metacharacters in the cd example");
+  // The non-TTY notice says what is actually missing (the echo), and does not
+  // claim that Enter never reaches the process — a pipe is still read.
+  const notice = nonInteractiveTerminalNotice();
+  assert.match(notice[0], /不会回显/);
+  assert.match(notice.join("\n"), /不转发按键|管道|后台任务/);
+  assert.doesNotMatch(notice.join("\n"), /回车也送不出去/, "stdin is still read; only the echo is missing");
+  // The cd line is a template: the placeholder must be spelled out as such and
+  // explained next to it, because a made-up path would fail when pasted.
+  assert.match(workspaceCdExample(), /^cd <换成你自己的项目目录>$/, "no silent placeholder path");
+  const danger = workspaceDangerHint(process.platform === "win32" ? "C:\\Windows" : "/etc");
+  const step = danger.find((l) => l.startsWith("  · 下一步："));
+  assert.ok(step, "a next step is given");
+  assert.match(step, /尖括号里的内容换成你的项目目录/, "the placeholder is explained in the next step");
+  assert.ok(danger.includes(`  → ${workspaceCdExample()}`), "the explained template is the line printed");
 });
 
 test("empty-project hint is suppressed once the workspace has a session", () => {
@@ -200,8 +214,8 @@ test("REPL start prints workspace + non-TTY notice and the examples only on firs
     const firstOut = stripAnsi(first.stdout);
     assert.equal(first.code, 0, `REPL must exit cleanly\nSTDOUT:\n${first.stdout}\nSTDERR:\n${first.stderr}`);
 
-    const wsLines = firstOut.split(/\r?\n/).filter((l) => l.startsWith("workspace = "));
-    assert.deepEqual(wsLines, [`workspace = ${canonicalPath(ws)}`], "exactly one workspace line with the absolute path");
+    const wsLines = firstOut.split(/\r?\n/).filter((l) => l.startsWith("当前工作区："));
+    assert.deepEqual(wsLines, [`当前工作区：${canonicalPath(ws)}`], "exactly one workspace line with the absolute path");
 
     assert.match(firstOut, /不是真终端/, "stdin is a pipe → the non-TTY reminder must be printed");
     assert.match(firstOut, /这个目录还没有项目文件/, "an empty project gets the first-run examples");
@@ -209,7 +223,7 @@ test("REPL start prints workspace + non-TTY notice and the examples only on firs
     const second = await runReplOnce(ws, dataHome);
     const secondOut = stripAnsi(second.stdout);
     assert.equal(second.code, 0, `second start must also exit cleanly\nSTDERR:\n${second.stderr}`);
-    assert.match(secondOut, /workspace = /, "the workspace line is printed on every start");
+    assert.match(secondOut, /当前工作区：/, "the workspace line is printed on every start");
     assert.doesNotMatch(secondOut, /这个目录还没有项目文件/, "the first-run examples must never appear twice");
   } finally {
     cleanupTempDir(root, "startup-guidance-repl");

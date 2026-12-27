@@ -1163,7 +1163,7 @@ export function createBashSandbox(): BashSandbox {
  * Startup guidance for the human REPL — never in engine mode: the desktop
  * child's stdout is the JSONL protocol, so not one byte may be added there.
  *
- * Prints `workspace = <abs>` (one line), plus — only when it matters — the
+ * Prints `当前工作区：<abs>` (one line), plus — only when it matters — the
  * dangerous-workspace warning and the "stdin is not a real terminal" reminder.
  * All three reuse src/runtime/startup-guidance.ts so the wording lives in one
  * place, and none of them blocks startup: each ends with a command to retype.
