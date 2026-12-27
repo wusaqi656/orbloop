@@ -106,13 +106,17 @@ test("a 936 console gets readable output once the launcher sets UTF-8", { skip: 
 
   const { before, after, applied } = JSON.parse(result) as { before: string; after: string; applied: boolean };
   assert.equal(applied, true, "the switch must actually run on Windows");
-  // Control inside the same run: on 936 the localized reply is GBK, i.e. it can
-  // NOT be read as UTF-8 — that is exactly the mojibake the switch removes.
+  // Control inside the same run: the probe really started on 936, so removing
+  // the chcp call leaves `after` reporting 936 as well.
   assert.match(before, /936/, `probe must start on the legacy code page: ${JSON.stringify(before)}`);
-  assert.equal(before.includes("\ufffd"), true, `936 output must be unreadable (control): ${JSON.stringify(before)}`);
-  // After the launcher's step the same call reads cleanly and reports UTF-8.
   assert.match(after, /65001/, `a child process must now see UTF-8: ${JSON.stringify(after)}`);
   assert.equal(after.includes("\ufffd"), false, `65001 output must decode cleanly: ${JSON.stringify(after)}`);
+  // A localized Windows answers `chcp` in Chinese: those bytes are GBK at 936,
+  // so they can not be read as UTF-8. Asserted only where the reply is actually
+  // localized — an English install answers in ASCII on any code page.
+  if (/[^\x00-\x7f]/.test(before)) {
+    assert.equal(before.includes("\ufffd"), true, `936 output must be unreadable (control): ${JSON.stringify(before)}`);
+  }
 });
 
 test("bin/orbloop.js keeps passing argv and exit codes through under a 936 console", { skip: !isWindows && "Windows-only console behaviour" }, async () => {
