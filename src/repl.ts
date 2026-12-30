@@ -113,6 +113,7 @@ import { checkLatestRelease, updateCheckEnabled } from "./runtime/update-check.j
 import { runToolBatch } from "./runtime/tool-batch.js";
 import { getTurnLimits, turnLimitReason, normalizePendingToolName, turnStopNotice, turnStopReason } from "./runtime/turn-limits.js";
 import { chargeTurnTokens, createTurnBudgetState, tokenBudgetNote } from "./runtime/turn-budget.js";
+import { repetitiveBlockedNotice, repetitiveRecoveryPrompt, repetitiveStopNotice } from "./runtime/turn-limits-extra.js";
 import { getCostLimits, costLimitReason, estimateCostUsd, rollCostDay } from "./runtime/cost.js";
 import { readDailyCostRecovering, addDailyCost } from "./runtime/daily-cost.js";
 import { createRuntimeState, createTurnState, type ReadyRuntimeState } from "./runtime/state.js";
@@ -611,6 +612,10 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
   // Per-turn ask budget: reset for every turn (user or autonomous).
   resetAskTurnBudget(askBudget);
   let autonomousTokens = 0;
+  // Issue #2: age the "stuck fingerprint" memory once per turn. A fingerprint
+  // from an older turn stops being treated as the call to block, so an old
+  // memory can never become a permanent tool block; the counter caps at 2.
+  if (runtimeState.stuckToolFingerprint) runtimeState.stuckToolTurnsAgo = Math.min(2, runtimeState.stuckToolTurnsAgo + 1);
   const allTools=runtimeState.services.toolRegistry?.listAll()??[];
   // Autonomous turns expose ONLY the restricted read-only + messaging set — the
   // LLM cannot even see (let alone call) write/edit/bash/delegate tools.
@@ -709,6 +714,12 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
 
   // ---- Enhanced Recovery System ----
   const recentToolFingerprints: string[] = [];
+  // Has this turn executed a tool batch yet? Deliberately NOT derived from
+  // recentToolFingerprints: a mid-turn user message clears that array (#103/#109)
+  // so the model can answer from a clean slate, and `length === 0` would then be
+  // true again in the SAME turn — which would re-arm the cross-turn interception
+  // below for an action that is no longer this turn's first one.
+  let actRanThisTurn = false;
   let recoveryAttempts = 0;
   let failedStrategies: string[] = []; // Failure memory for this turn
   let turnCheckpoint: any[] = []; // Checkpoint before each step for rollback
@@ -760,9 +771,20 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
     let sameFp = 0;
     for (let i = recentToolFingerprints.length - 1; i >= 0 && lastFp && recentToolFingerprints[i] === lastFp; i--) sameFp++;
     if (lastFp && sameFp >= REPEATED_TOOL_CALL_LIMIT) {
-      ln(`  ${A.r}✕ Repetitive loop: same tool+args ${sameFp}x — stopping.${A.R}`);
       logEvent("AGENT_STUCK", { agentId: "coordinator", reason: "repetitive_hard_stop", turnCount: sameFp, detail: slicePairSafe(lastFp, 0, 80) });
-      errToChat(`模型连续 ${sameFp} 次调用相同的工具与参数，已判定为死循环并停止本轮。请修改任务描述或换一种方式后再试。`);
+      // Issue #95: detector is turn-local; remember the fingerprint across turns
+      // and tell the model in-context why the repeat cannot help.
+      const repeatedInPreviousTurn = runtimeState.stuckToolFingerprint === lastFp;
+      runtimeState.stuckToolFingerprint = lastFp;
+      runtimeState.stuckToolTurnsAgo = 0;
+      logEvent("REPETITIVE_RECOVERY", { fingerprint: slicePairSafe(lastFp, 0, 120), repeatCount: sameFp, repeatedInPreviousTurn });
+      safePushUserMsg(messages, repetitiveRecoveryPrompt({ fingerprint: lastFp, repeatCount: sameFp, repeatedInPreviousTurn }));
+      // One composed notice, two surfaces — same rule as the turn-limit stops
+      // above. The short English line printed here while the Chinese
+      // explanation went only to errToChat(), which is a no-op in the CLI.
+      const stopNotice = repetitiveStopNotice({ repeatCount: sameFp, fingerprint: lastFp, repeatLimit: REPEATED_TOOL_CALL_LIMIT, repeatedInPreviousTurn });
+      ln(systemLine(stopNotice, "error"));
+      errToChat(stopNotice);
       break;
     }
     // Smart compaction: truncate old tool outputs when context is tight
@@ -1040,7 +1062,35 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
       consecutiveEmptyTurns = 0; recoveryAttempts = 0; continuationNudges = 0; // Reset on productive turn
 
       // === ACT phase ===
-      recentToolFingerprints.push(toolCalls.map((tc:any)=>`${tc.name}:${JSON.stringify(tc.args)}`).join("|"));
+      const firstFp = toolCalls.map((tc:any)=>`${tc.name}:${JSON.stringify(tc.args)}`).join("|");
+      // Issue #95: the detector is turn-local, so "继续" gave the model a fresh
+      // quota and the same command ran again (14 more times in the report).
+      // On the FIRST turn after the stop, an identical first action is not
+      // executed: the reason goes back into the model's CONTEXT instead.
+      // One turn only — older memory must not become a permanent tool block —
+      // and only that turn's FIRST ACT call (`actRanThisTurn`, not
+      // `recentToolFingerprints.length`: an interrupt clears that array mid-turn
+      // and must not re-arm this interception). Once the model has tried
+      // something else, a later repeat is the in-turn 5x detector's job.
+      if (
+        runtimeState.stuckToolFingerprint
+        && runtimeState.stuckToolTurnsAgo <= 1
+        && !actRanThisTurn
+        && firstFp === runtimeState.stuckToolFingerprint
+      ) {
+        logEvent("REPETITIVE_BLOCKED", { fingerprint: slicePairSafe(firstFp, 0, 120), phase: "act", turnsAgo: runtimeState.stuckToolTurnsAgo });
+        safePushUserMsg(messages, repetitiveRecoveryPrompt({ fingerprint: firstFp, repeatCount: REPEATED_TOOL_CALL_LIMIT, repeatedInPreviousTurn: true }));
+        // The model did not change course after being told once: stop for
+        // real instead of spending the rest of the turn budget on repeats.
+        // Same composed notice on both surfaces (the yellow ✕ one-liner never
+        // reached the desktop and said nothing actionable in the terminal).
+        const blockedNotice = repetitiveBlockedNotice({ fingerprint: firstFp, repeatLimit: REPEATED_TOOL_CALL_LIMIT });
+        ln(systemLine(blockedNotice, "error"));
+        errToChat(blockedNotice);
+        break;
+      }
+      recentToolFingerprints.push(firstFp);
+      actRanThisTurn = true;
       if(recentToolFingerprints.length > 10) recentToolFingerprints.shift();
       const batch = await runToolBatch({
         toolCalls,
