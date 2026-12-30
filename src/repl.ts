@@ -114,6 +114,18 @@ import { runToolBatch } from "./runtime/tool-batch.js";
 import { getTurnLimits, turnLimitReason, normalizePendingToolName, turnStopNotice, turnStopReason } from "./runtime/turn-limits.js";
 import { chargeTurnTokens, createTurnBudgetState, tokenBudgetNote } from "./runtime/turn-budget.js";
 import { repetitiveBlockedNotice, repetitiveRecoveryPrompt, repetitiveStopNotice } from "./runtime/turn-limits-extra.js";
+import {
+  drainUserInterrupt,
+  hasUserInterrupt,
+  parkUserInterrupt,
+  userInterruptContinuedNotice,
+  userInterruptContinuedNotices,
+  userInterruptDroppedNotices,
+  userInterruptNotice,
+  userInterruptNotices,
+  userInterruptPrompt,
+  userInterruptPrompts,
+} from "./runtime/user-interrupt.js";
 import { getCostLimits, costLimitReason, estimateCostUsd, rollCostDay } from "./runtime/cost.js";
 import { readDailyCostRecovering, addDailyCost } from "./runtime/daily-cost.js";
 import { createRuntimeState, createTurnState, type ReadyRuntimeState } from "./runtime/state.js";
@@ -569,14 +581,200 @@ const eofGuard = createEofExitGuard(() => saveSessionAndExit());
 
 // ---- Query Mutex: serialize queryLoop calls from REPL and WeChat ----
  // true while any query (REPL or WeChat) is running or queued
-function enqueueQuery(input: string, source: "user" | "autonomous" = "user"): Promise<string> {
+type EnqueueQueryResult =
+  | { status: "parked" }
+  | { status: "completed"; text: string };
+
+function enqueueQuery(input: string, source: "user" | "autonomous" = "user"): Promise<EnqueueQueryResult> {
+  // Issue #3: a user message that arrives while a turn is running must reach
+  // the model BEFORE its next call, not after the whole turn ends.
+  // Parking it here keeps the queueing behaviour for autonomous turns.
+  if (source === "user" && runtimeState.mainQueryActive && parkUserInterrupt(runtimeState.services.userInterrupt, input)) {
+    // The caller must not treat this as a finished turn: no save, status=idle
+    // or prompt may happen while the active turn is still running.
+    return Promise.resolve({ status: "parked" });
+  }
   const prev = runtimeState._queryQueue;
-  let resolve: (v: string) => void;
-  const next = new Promise<string>(r => { resolve = r; });
+  let resolve!: (v: EnqueueQueryResult) => void;
+  const next = new Promise<EnqueueQueryResult>(r => { resolve = r; });
   runtimeState._queryQueue = next;
   eofGuard.beginTurn();
-  prev.then(() => { runtimeState.mainQueryActive = true; return queryLoop(input, { source }).finally(() => { runtimeState.mainQueryActive = false; eofGuard.endTurn(); }).then(resolve!, resolve!); });
+  prev.then(async () => {
+    runtimeState.mainQueryActive = true;
+    const outputs: string[] = [];
+    let nextInput: string | null = input;
+    let nextSource: "user" | "autonomous" = source;
+    let failure: string | null = null;
+    try {
+      while (nextInput !== null) {
+        // Each iteration is its OWN queryLoop call, so every continued round
+        // gets a complete fresh budget: the step counter, `turnStartedAt` and
+        // `turnTokensSpent` are locals of queryLoop, not accumulated across the
+        // rounds stitched together here. One `enqueueQuery` can therefore burn
+        // several full budgets — deliberate, because each late message is a new
+        // user instruction, and it is bounded by how often the user types.
+        outputs.push(await queryLoop(nextInput, { source: nextSource }));
+        if (runtimeState.isExiting) break;
+        // Ctrl+C (or a desktop stop) ended that turn on purpose, so it must also
+        // end the continuation: queryLoop clears globalLoopAborted on entry, so
+        // resuming here would quietly undo the stop the user just asked for.
+        // Everything still parked belongs to the killed turn → drop it, once,
+        // out loud. Trade-off: a message typed a split second before Ctrl+C is
+        // lost instead of being run — re-sending costs one keystroke, whereas a
+        // turn that restarts itself after "stop" is the bug being fixed here.
+        if (runtimeState.globalLoopAborted) {
+          const dropped = drainUserInterrupt(runtimeState.services.userInterrupt);
+          if (dropped.length > 0) {
+            const droppedNotice = userInterruptDroppedNotices(dropped.map((p) => p.text));
+            ln(systemLine(droppedNotice, "warn"));
+            errToChat(droppedNotice);
+          }
+          break;
+        }
+        // A message can arrive while the final answer is streaming, after the
+        // last model call has already started. It is too late for the current
+        // turn, but it must not be lost: run everything still parked, in
+        // arrival order, as the next user turn before finishing this enqueue.
+        const late = drainUserInterrupt(runtimeState.services.userInterrupt);
+        if (late.length === 0) break;
+        const lateTexts = late.map((p) => p.text);
+        // Say it out loud: otherwise pressing Enter during the previous answer
+        // produced no output at all until the next round started. Same text on
+        // both surfaces (#93/#97): the terminal line and the desktop chat.
+        const continuedNotice = lateTexts.length === 1
+          ? userInterruptContinuedNotice(lateTexts[0])
+          : userInterruptContinuedNotices(lateTexts);
+        ln(systemLine(continuedNotice, "warn"));
+        errToChat(continuedNotice);
+        nextInput = lateTexts.join("\n");
+        // Only user messages are parked, so a follow-up for late input is a
+        // user turn even if the turn they arrived during was autonomous.
+        nextSource = "user";
+      }
+    } catch (e) {
+      failure = e instanceof Error ? e.message : String(e);
+    } finally {
+      runtimeState.mainQueryActive = false;
+      eofGuard.endTurn();
+    }
+    resolve({ status: "completed", text: failure ?? outputs.filter(Boolean).join("\n") });
+  }).catch((e) => {
+    // `prev` is always resolved by enqueueQuery; defensive only.
+    runtimeState.mainQueryActive = false;
+    resolve({ status: "completed", text: e instanceof Error ? e.message : String(e) });
+  });
   return next;
+}
+
+// ---- The REPL's per-line user turn -----------------------------------------
+// Everything that closes a turn runs through `turnClose`, because the parked
+// branch below must do NONE of it: saving, the idle status bar and the prompt
+// belong to the turn that still owns the input (pinned by
+// tests2/user-interrupt.test.ts). Production wiring is the real three calls.
+interface TurnClose {
+  save(): void;
+  status(state: string): void;
+  prompt(): void;
+}
+const defaultTurnClose: TurnClose = {
+  save: () => saveSessionState(),
+  status: (state) => status(state),
+  prompt: () => { if (!eofGuard.eofSeen()) runtimeState.services._mainRl?.prompt(); },
+};
+let turnClose: TurnClose = defaultTurnClose;
+
+/** Drop whatever the user had half-typed: the turn (or the parked branch) is
+ *  done with the line it came from. No readline in tests → no-op. */
+function resetDraftLine(): void {
+  const rl = runtimeState.services._mainRl as any;
+  if (!rl) return;
+  rl.line = ""; rl.cursor = 0;
+}
+
+/**
+ * One accepted (non-slash) user line → one user turn.
+ *
+ * Module-level rather than inline in runRepl so the parked branch is reachable
+ * from tests: a message that arrives while another turn is running is parked
+ * and returns WITHOUT closing the turn.
+ */
+async function runUserTurn(input: string): Promise<void> {
+  runtimeState.services.promptHistory.add(input, runtimeState.sessionId);
+  // Auto-title: first user input becomes session title
+  if (runtimeState.userInputs.length === 0) {
+    try {
+      const metaPath = dataPath("sessions", runtimeState.sessionId, "meta.json");
+      if (fexists(metaPath)) {
+        const meta = JSON.parse(readFileSync(metaPath, "utf-8"));
+        meta.title = input.slice(0, 80);
+        writeFileSync(metaPath, JSON.stringify(meta, null, 2), "utf-8");
+      }
+    } catch  (e){ reportError("repl", e); }
+  }
+  runtimeState.userInputs.push(input);
+  // queryLoop owns conversationHistory now: it appends this input exactly
+  // once at the end of the turn. Pre-pushing here made the CLI send the
+  // current message twice and store it twice.
+
+  status("reasoning");
+  runtimeState.services.blackboard?.sync({ state: "reasoning", currentTask: input.slice(0, 120) });
+  const outcome = await enqueueQuery(input);
+  if (outcome.status === "parked") {
+    // The active turn owns this input now. Its completion path will do the
+    // save/status/prompt work; doing it here would mark the session idle and
+    // show a prompt while that turn is still running.
+    resetDraftLine();
+    return;
+  }
+  const loopResult = outcome.text;
+  resetDraftLine();
+  // Auto-extract memories only after substantial tasks (not casual chat)
+  if (loopResult && loopResult.length > 100) {
+    runtimeState.services.memoryExtractor?.extract({taskDescription:input,userInput:input,workerResult:loopResult,agentId:"coordinator",sessionId: runtimeState.sessionId});
+    runtimeState.services.memoryStorage?.flushToDisk();
+    // Auto git commit to track project progress
+    try {
+      const nullDev = process.platform === "win32" ? "2>nul" : "2>/dev/null";
+      const status = execSync(`git status --porcelain ${nullDev} || echo ''`, { encoding: "utf-8", timeout: 5000, shell: true as any }).trim();
+      if (status && !status.includes("fatal:")) {
+        const summary = input.slice(0, 60).replace(/"/g, "'");
+        // add/commit retry on index.lock — two instances committing in the same
+        // instant otherwise silently drops one of the commits.
+        gitExecRetry(`git add -A ${nullDev}`);
+        // Capture staged diff for the commit report (commit would clear it)
+        let statText = "", diffText = "";
+        try {
+          statText = execSync(`git diff --cached --stat ${nullDev}`, { encoding: "utf-8", timeout: 5000, shell: true as any }).trim();
+          diffText = execSync(`git diff --cached ${nullDev}`, { encoding: "utf-8", timeout: 5000, shell: true as any }).trim();
+        } catch  (e){ /* empty diff */  reportError("repl", e); }
+        gitExecRetry(`git commit -m "[orbloop] ${summary}" ${nullDev}`);
+        ln(systemLine(`git: committed [orbloop] ${summary}`, "success"));
+        // Change report: file list + colored +/- sample lines
+        const statLines = statText.split("\n").filter(l => /^\S.*\|\s+\d+/.test(l));
+        for (const sl of statLines.slice(0, 6)) {
+          const f = sl.split("|")[0]?.trim() || sl;
+          const n = sl.match(/\|\s+(\d+)/)?.[1] || "";
+          ln(`  ${A.D}· ${f}${A.R} ${A.w}${n}${A.R}`);
+        }
+        const diffLines = diffText.split("\n");
+        const colored: string[] = [];
+        for (const l of diffLines) {
+          if (l.startsWith("+") && !l.startsWith("+++")) colored.push(`    ${A.g}+ ${l.slice(1).slice(0, 90)}${A.R}`);
+          else if (l.startsWith("-") && !l.startsWith("---")) colored.push(`    ${A.r}- ${l.slice(1).slice(0, 90)}${A.R}`);
+          if (colored.length >= 10) break;
+        }
+        for (const cl of colored) ln(cl);
+        const totalChanged = diffLines.filter(l => l.startsWith("+") && !l.startsWith("+++") || l.startsWith("-") && !l.startsWith("---")).length;
+        if (totalChanged > colored.length) ln(`  ${A.D}… ${totalChanged - colored.length} more changed lines${A.R}`);
+      }
+    } catch  (e){ /* not a git repo */  reportError("repl", e); }
+  }
+  turnClose.save(); // Auto-save after each completed task
+  // Keep a durable record of what we just did — others answer "对方刚才干了什么" from this.
+  runtimeState.services.blackboard?.sync({ state: "idle", currentTask: "", lastTask: input.slice(0, 120), lastResult: String(loopResult ?? "").slice(0, 300) });
+  syncSubtasks();
+  turnClose.status("idle");
+  turnClose.prompt();
 }
 
 // Sanitize messages: fix orphaned tool messages and incomplete tool_calls
@@ -739,6 +937,28 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
   runtimeState.globalLoopAborted = false;
   while(true){
     if(runtimeState.globalLoopAborted){ln(systemLine("Loop aborted by user", "warn"));break;}
+    // Issue #3: the user typed something while this turn was running.
+    // Surface it BEFORE the next model call: the model must answer the user
+    // first instead of replaying its last tool call.
+    if (hasUserInterrupt(runtimeState.services.userInterrupt)) {
+      const pending = drainUserInterrupt(runtimeState.services.userInterrupt);
+      if (pending.length > 0) {
+        const texts = pending.map((p) => p.text);
+        for (const p of pending) {
+          logEvent("USER_INTERRUPT", { text: p.text.slice(0, 500), step: stepNum, llmCalls, batchSize: pending.length });
+        }
+        // Every parked message reaches the model, in arrival order. One
+        // combined notice gives the user the same order (and says which one
+        // is the latest instruction).
+        const notice = texts.length === 1 ? userInterruptNotice(texts[0]) : userInterruptNotices(texts);
+        ln(systemLine(notice, "warn"));
+        errToChat(notice);
+        safePushUserMsg(messages, texts.length === 1 ? userInterruptPrompt(texts[0]) : userInterruptPrompts(texts));
+        // Let the model answer the user from a clean slate, not from a tool
+        // call that is about to be replayed.
+        recentToolFingerprints.length = 0;
+      }
+    }
     // Hard turn bounds: unlike the soft empty/repeat/recovery detectors below,
     // these cannot be dodged by changing tools/arguments every step.
     syncDailyCost(costState, costLimits.maxDailyUsd); // another engine may have spent since our last check
@@ -1997,7 +2217,10 @@ export async function bootstrap(): Promise<EngineHandle> {
   return {
     sessionId: runtimeState.sessionId,
     config: runtimeState.services.config,
-    query: (input: string, source?: "user" | "autonomous") => enqueueQuery(input, source ?? "user"),
+    query: async (input: string, source?: "user" | "autonomous") => {
+      const outcome = await enqueueQuery(input, source ?? "user");
+      return outcome.status === "completed" ? outcome.text : "";
+    },
     completions: (prefix: string) => runtimeState.services.slashParser.getCompletions(prefix),
     abort: () => {
       // Mirror the REPL's Ctrl+C: stop the LLM call and any running tools.
@@ -2082,73 +2305,7 @@ function runRepl(): void {
     const input=line.trim();
     if(!input){prompt();return;}
     if(input.startsWith("/")){runtimeState.services.promptHistory.add(input, runtimeState.sessionId);const h=await slash(input);status("idle");prompt();if(h)return;}
-    runtimeState.services.promptHistory.add(input, runtimeState.sessionId);
-    // Auto-title: first user input becomes session title
-    if (runtimeState.userInputs.length === 0) {
-      try {
-        const metaPath = dataPath("sessions", runtimeState.sessionId, "meta.json");
-        if (fexists(metaPath)) {
-          const meta = JSON.parse(readFileSync(metaPath, "utf-8"));
-          meta.title = input.slice(0, 80);
-          writeFileSync(metaPath, JSON.stringify(meta, null, 2), "utf-8");
-        }
-      } catch  (e){ reportError("repl", e); }
-    }
-    runtimeState.userInputs.push(input);
-    // queryLoop owns conversationHistory now: it appends this input exactly
-    // once at the end of the turn. Pre-pushing here made the CLI send the
-    // current message twice and store it twice.
-
-    status("reasoning");
-    runtimeState.services.blackboard?.sync({ state: "reasoning", currentTask: input.slice(0, 120) });
-    const loopResult = await enqueueQuery(input);
-    (rl as any).line="";(rl as any).cursor=0;
-    // Auto-extract memories only after substantial tasks (not casual chat)
-    if (loopResult && loopResult.length > 100) {
-      runtimeState.services.memoryExtractor?.extract({taskDescription:input,userInput:input,workerResult:loopResult,agentId:"coordinator",sessionId: runtimeState.sessionId});
-      runtimeState.services.memoryStorage?.flushToDisk();
-      // Auto git commit to track project progress
-      try {
-        const nullDev = process.platform === "win32" ? "2>nul" : "2>/dev/null";
-        const status = execSync(`git status --porcelain ${nullDev} || echo ''`, { encoding: "utf-8", timeout: 5000, shell: true as any }).trim();
-        if (status && !status.includes("fatal:")) {
-          const summary = input.slice(0, 60).replace(/"/g, "'");
-          // add/commit retry on index.lock — two instances committing in the same
-          // instant otherwise silently drops one of the commits.
-          gitExecRetry(`git add -A ${nullDev}`);
-          // Capture staged diff for the commit report (commit would clear it)
-          let statText = "", diffText = "";
-          try {
-            statText = execSync(`git diff --cached --stat ${nullDev}`, { encoding: "utf-8", timeout: 5000, shell: true as any }).trim();
-            diffText = execSync(`git diff --cached ${nullDev}`, { encoding: "utf-8", timeout: 5000, shell: true as any }).trim();
-          } catch  (e){ /* empty diff */  reportError("repl", e); }
-          gitExecRetry(`git commit -m "[orbloop] ${summary}" ${nullDev}`);
-          ln(systemLine(`git: committed [orbloop] ${summary}`, "success"));
-          // Change report: file list + colored +/- sample lines
-          const statLines = statText.split("\n").filter(l => /^\S.*\|\s+\d+/.test(l));
-          for (const sl of statLines.slice(0, 6)) {
-            const f = sl.split("|")[0]?.trim() || sl;
-            const n = sl.match(/\|\s+(\d+)/)?.[1] || "";
-            ln(`  ${A.D}· ${f}${A.R} ${A.w}${n}${A.R}`);
-          }
-          const diffLines = diffText.split("\n");
-          const colored: string[] = [];
-          for (const l of diffLines) {
-            if (l.startsWith("+") && !l.startsWith("+++")) colored.push(`    ${A.g}+ ${l.slice(1).slice(0, 90)}${A.R}`);
-            else if (l.startsWith("-") && !l.startsWith("---")) colored.push(`    ${A.r}- ${l.slice(1).slice(0, 90)}${A.R}`);
-            if (colored.length >= 10) break;
-          }
-          for (const cl of colored) ln(cl);
-          const totalChanged = diffLines.filter(l => l.startsWith("+") && !l.startsWith("+++") || l.startsWith("-") && !l.startsWith("---")).length;
-          if (totalChanged > colored.length) ln(`  ${A.D}… ${totalChanged - colored.length} more changed lines${A.R}`);
-        }
-      } catch  (e){ /* not a git repo */  reportError("repl", e); }
-    }
-    saveSessionState(); // Auto-save after each completed task
-    // Keep a durable record of what we just did — others answer "对方刚才干了什么" from this.
-    runtimeState.services.blackboard?.sync({ state: "idle", currentTask: "", lastTask: input.slice(0, 120), lastResult: String(loopResult ?? "").slice(0, 300) });
-    syncSubtasks();
-    status("idle");prompt();
+    await runUserTurn(input);
   });
   rl.on("SIGINT", ()=>{
     // Session-end summary in progress → second Ctrl+C exits immediately
@@ -2198,8 +2355,20 @@ if (process.env.ORBLOOP_ENGINE === "1") {
 if (process.env.ORBLOOP_TEST === "1") {
   (globalThis as any).__orbloopTest = {
     queryLoop,
+    enqueueQuery,
     state() { return runtimeState; },
     resetRuntimeState() { Object.assign(runtimeState, createRuntimeState()); return runtimeState; },
+    // Issue #3: drive the mid-turn user interrupt from a test.
+    pushUserInterrupt(text: string) {
+      return parkUserInterrupt(runtimeState.services.userInterrupt, text);
+    },
+    clearUserInterrupt() { drainUserInterrupt(runtimeState.services.userInterrupt); },
+    // The REPL's per-line path, plus the turn-closing calls it uses, so a test
+    // can count them (a parked message must close nothing).
+    runUserTurn(input: string) { return runUserTurn(input); },
+    setTurnClose(hooks: { save(): void; status(state: string): void; prompt(): void } | null) {
+      turnClose = hooks ?? defaultTurnClose;
+    },
     setDeps(d: any) {
       if (d.provider !== undefined) runtimeState.services.provider = d.provider;
       if (d.toolRegistry !== undefined) runtimeState.services.toolRegistry = d.toolRegistry;
