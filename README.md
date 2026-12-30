@@ -214,7 +214,7 @@ orbloop send <session-id> <message>
 | `orbloop:edit` | Surgical string replacement in a file |
 | `orbloop:ls` | List directory contents |
 | `orbloop:mkdir` | Create directory recursively |
-| `orbloop:rm` | Delete file/directory (with safety guards) |
+| `orbloop:rm` | Delete file/directory (same delete list as the bash path gate; `node_modules` / the workspace root need one extra confirmation) |
 | `orbloop:find` | Find files by name pattern |
 | `orbloop:view` | Browse directory tree |
 
@@ -238,6 +238,8 @@ orbloop send <session-id> <message>
 | Tool | Description |
 |---|---|
 | `orbloop:bash` | Execute shell commands (spawn, streaming, timeout, exit code) |
+
+> **bash 路径门只保护命令行里字面写明的目标**：删除判定与 `orbloop:rm` 是同一份清单（系统路径、`.git/.orbloop/.claude/.env*`、`~/.ssh`、工作区根硬拒；`node_modules` 要 rm 工具单独确认一次）。命令运行时才算出目标的部分不在检查范围 —— 通配符（`rm -rf node_modules/*`）、`xargs`、`find -exec`、`bash -c`/脚本、`git clean -fdx`、`cmd /c rd` 等要么只报一行缺口、要么完全不报；这些是已知 follow-up（见 #76），不要把这道门当成沙箱。
 
 ### Memory & Planning
 | Tool | Description |
