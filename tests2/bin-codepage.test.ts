@@ -15,15 +15,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 import { buildChildEnv } from "../bin/path-env.js";
 import { buildSpawnOptions, buildTsxLaunch, setConsoleUtf8 } from "../bin/launch.js";
 import { REPO_ROOT } from "./helpers/tsx-spawn.js";
 import { isolatedProcessEnv } from "./helpers/isolated-env.js";
 import { cleanupTempDir } from "./helpers/test-cleanup.js";
+// The wrapper helpers are pure and have their own file: console-codepage-probe.mjs
+// is a script (it runs `chcp` at load time), so it must never be imported.
+import { codePagePathRef, writeCodePageWrapper } from "./helpers/console-codepage-wrapper.mjs";
 
 const isWindows = process.platform === "win32";
 const PROBE = join(REPO_ROOT, "tests2", "helpers", "console-codepage-probe.mjs");
@@ -135,18 +138,20 @@ test("a 936 console gets readable output once the launcher sets UTF-8", { skip: 
 test("bin/orbloop.js keeps passing argv and exit codes through under a 936 console", { skip: !isWindows && "Windows-only console behaviour" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "orbloop-bin-cp-"));
   try {
-    // A .cmd wrapper keeps every quote inside the file: the command line handed
-    // to cmd.exe stays a single path, so nothing is re-parsed by the shell.
-    const wrapper = join(root, "run.cmd");
-    writeFileSync(
-      wrapper,
-      `@echo off\r\nchcp 936 >nul\r\n"${process.execPath}" "${join(REPO_ROOT, "bin", "orbloop.js")}" sessions\r\n`,
-      "utf-8",
-    );
+    // Every path the wrapper can carry must survive `chcp 936`: after that line
+    // cmd.exe parses the rest of the file as GBK, so an absolute path containing
+    // a non-ASCII Windows user name (C:\Users\<中文>\…) is re-read as mojibake and
+    // cmd.exe answers 系统找不到指定的路径 — issue #9. The helper writes the paths
+    // relative (ASCII) where it can and hands the rest over through `env`.
+    const { wrapper, env } = writeCodePageWrapper(root, {
+      execPath: process.execPath,
+      scriptPath: join(REPO_ROOT, "bin", "orbloop.js"),
+      args: ["sessions"],
+    });
     const result = await new Promise<{ code: number | null; out: string }>((resolve, reject) => {
       const child = spawn("cmd.exe", ["/d", "/c", wrapper], {
         cwd: root,
-        env: isolatedProcessEnv({ ORBLOOP_DATA_HOME: join(root, "data"), NO_COLOR: "1" }),
+        env: isolatedProcessEnv({ ...env, ORBLOOP_DATA_HOME: join(root, "data"), NO_COLOR: "1" }),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -161,4 +166,26 @@ test("bin/orbloop.js keeps passing argv and exit codes through under a 936 conso
   } finally {
     cleanupTempDir(root, "bin-codepage");
   }
+});
+
+test("wrapper paths: relative ASCII inline, anything else through the environment", () => {
+  // Windows path rules on purpose: the script is only ever read by cmd.exe. With
+  // POSIX `path.relative` these two `C:\` paths would "relativize" into
+  // `../../C:\repo\…`, i.e. an inline path that proves nothing on Linux.
+  const inline = codePagePathRef(win32.join("C:\\tmp", "cp-root"), "C:\\repo\\bin\\orbloop.js", "CP_X");
+  assert.equal(inline.literal, win32.join("..", "..", "repo", "bin", "orbloop.js"));
+  assert.equal(win32.isAbsolute(inline.literal), false, "the inline form must stay relative");
+  assert.deepEqual(inline.env, {}, "no environment indirection needed here");
+
+  // A localized path can never be inlined: cmd.exe would re-read the UTF-8 bytes
+  // as GBK after `chcp 936`, so it goes through the child environment instead.
+  const localized = codePagePathRef("C:\\tmp\\cp-root", "C:\\Users\\张三\\orbloop\\bin\\orbloop.js", "CP_X");
+  assert.equal(localized.literal, "%CP_X%", "non-ASCII must not reach the script");
+  assert.deepEqual(localized.env, { CP_X: "C:\\Users\\张三\\orbloop\\bin\\orbloop.js" });
+
+  // Different drive: `relative` degrades to an absolute path, the other way the
+  // "it is relative" assumption breaks silently.
+  const crossDrive = codePagePathRef("C:\\tmp\\cp-root", "D:\\repo\\bin\\orbloop.js", "CP_X");
+  assert.equal(crossDrive.literal, "%CP_X%", "a cross-drive path must not be inlined");
+  assert.deepEqual(crossDrive.env, { CP_X: "D:\\repo\\bin\\orbloop.js" });
 });

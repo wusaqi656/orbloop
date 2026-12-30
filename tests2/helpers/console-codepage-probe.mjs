@@ -10,6 +10,9 @@
 // are GBK (mojibake when decoded as UTF-8), after 65001 they are UTF-8. That is
 // the readability evidence; on an English install the reply is ASCII, so the
 // test only checks the code-page number there.
+//
+// This file is a SCRIPT and runs its probe at load time, so nothing imports it —
+// the wrapper helpers the test needs live in console-codepage-wrapper.mjs.
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { setConsoleUtf8 } from "../../bin/launch.js";
