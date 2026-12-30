@@ -17,13 +17,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import { buildChildEnv } from "../bin/path-env.js";
 import { buildSpawnOptions, buildTsxLaunch, setConsoleUtf8 } from "../bin/launch.js";
 import { REPO_ROOT } from "./helpers/tsx-spawn.js";
 import { isolatedProcessEnv } from "./helpers/isolated-env.js";
 import { cleanupTempDir } from "./helpers/test-cleanup.js";
+import { writeCodePageWrapper } from "./helpers/console-codepage-probe.mjs";
 
 const isWindows = process.platform === "win32";
 const PROBE = join(REPO_ROOT, "tests2", "helpers", "console-codepage-probe.mjs");
@@ -135,14 +136,17 @@ test("a 936 console gets readable output once the launcher sets UTF-8", { skip: 
 test("bin/orbloop.js keeps passing argv and exit codes through under a 936 console", { skip: !isWindows && "Windows-only console behaviour" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "orbloop-bin-cp-"));
   try {
-    // A .cmd wrapper keeps every quote inside the file: the command line handed
-    // to cmd.exe stays a single path, so nothing is re-parsed by the shell.
-    const wrapper = join(root, "run.cmd");
-    writeFileSync(
-      wrapper,
-      `@echo off\r\nchcp 936 >nul\r\n"${process.execPath}" "${join(REPO_ROOT, "bin", "orbloop.js")}" sessions\r\n`,
-      "utf-8",
-    );
+    // Every path in the wrapper is RELATIVE to the child cwd (the temp root) and
+    // the whole script is ASCII: after `chcp 936` cmd.exe parses the file as GBK,
+    // so an absolute path containing a non-ASCII Windows user name
+    // (C:\Users\<中文>\…) would be re-read as mojibake and cmd.exe would answer
+    // 系统找不到指定的路径 — issue #9.
+    const nodeRel = relative(root, process.execPath);
+    const launcherRel = relative(root, join(REPO_ROOT, "bin", "orbloop.js"));
+    const wrapper = writeCodePageWrapper(root, [
+      "chcp 936 >nul",
+      `"${nodeRel}" "${launcherRel}" sessions`,
+    ]);
     const result = await new Promise<{ code: number | null; out: string }>((resolve, reject) => {
       const child = spawn("cmd.exe", ["/d", "/c", wrapper], {
         cwd: root,
@@ -156,7 +160,8 @@ test("bin/orbloop.js keeps passing argv and exit codes through under a 936 conso
       child.on("error", reject);
       child.on("close", (code) => resolve({ code, out }));
     });
-    assert.equal(result.code, 0, `launcher must still exit 0\n${result.out}`);
+    assert.equal(result.code, 0, `launcher must still exit 0
+${result.out}`);
     assert.match(result.out, /No sessions found/, "the argv (`sessions`) and its exit code survive the code-page step");
   } finally {
     cleanupTempDir(root, "bin-codepage");
