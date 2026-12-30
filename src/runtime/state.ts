@@ -170,6 +170,10 @@ interface RuntimeIdentity {
 interface RuntimeServices {
   autoVerifyFn: typeof autoVerify | null;
   engineSink: ((ev: any) => void) | null;
+  /** Issue #3: a message the user typed while a turn is still running. Parked
+   *  here so queryLoop can surface it before the next model call instead of
+   *  queueing it behind the whole turn. */
+  userInterrupt: import("./user-interrupt.js").UserInterruptState;
   autonomyRunner: AutonomyRunner | null;
   backgroundTaskBusy: boolean;
   autonomyTimer: ReturnType<typeof setInterval> | null;
@@ -259,6 +263,7 @@ function createRuntimeServices(): RuntimeServices {
   return {
     autoVerifyFn: autoVerify,
     engineSink: null,
+    userInterrupt: { pending: null, extra: [] },
     autonomyRunner: null,
     backgroundTaskBusy: false,
     autonomyTimer: null,
