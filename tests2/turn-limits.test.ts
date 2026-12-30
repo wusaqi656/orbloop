@@ -16,6 +16,7 @@ const runtimeState = seam.state();
 const { runModelCall } = await import("../src/runtime/model-call.js");
 const { getTurnLimits, turnLimitReason, turnStopNotice, turnStopReason, normalizePendingToolName } = await import("../src/runtime/turn-limits.js");
 const { addDailyCost } = await import("../src/runtime/daily-cost.js");
+const { tokenBudgetNote } = await import("../src/runtime/turn-budget.js");
 
 const HINT = "。可简化任务、拆分步骤，或调高 ORBLOOP_MAX_STEPS / ORBLOOP_TURN_TIMEOUT_MS / ORBLOOP_TURN_MAX_TOKENS / ORBLOOP_MAX_TURN_COST_USD。";
 const COUNTING = "steps = loop iterations (one model reply + its tool batch); llmCalls = model replies; toolCalls = individual tool invocations";
@@ -125,7 +126,9 @@ test("hard token budget stops the turn even with changing tools", async () => {
   try {
     setupLoop(varyingToolProvider(counter));
     await seam.queryLoop("spend tokens forever");
-    assert.equal(counter.calls, 3, "10 tokens/call: crosses 25 at call 3");
+    // First call bills its whole prompt (10); each later call bills only what the
+    // prompt ADDED plus the completion (2). 10 + 2*n crosses 25 at call 9.
+    assert.equal(counter.calls, 9, "first call in full, later calls incremental: crosses 25 at call 9");
   } finally {
     setEnv({ ORBLOOP_MAX_STEPS: undefined, ORBLOOP_TURN_MAX_TOKENS: undefined, ORBLOOP_TURN_TIMEOUT_MS: undefined, ORBLOOP_LLM_TIMEOUT_MS: undefined });
   }
@@ -275,10 +278,13 @@ test("post-step stop notice names the tool calls that never ran", async () => {
     setupLoop(varyingToolProvider(counter));
     const chat = captureChat();
     try { await seam.queryLoop("spend tokens forever"); } finally { chat.stop(); }
-    assert.equal(counter.calls, 3, "10 tokens/call: crosses 25 at step 3");
+    assert.equal(counter.calls, 9, "first call in full, later calls incremental: crosses 25 at step 9");
     assert.equal(
       stopNoticeOf(chat.messages),
-      `本轮已停止：token budget exceeded (30/25) at step 3/50；模型回复已产出，但其中 1 个工具调用未执行（read）；${counts(3, 3, 2)}${HINT}`,
+      `本轮已停止：token budget exceeded (26/25) at step 9/50；模型回复已产出，但其中 1 个工具调用未执行（read）；${counts(9, 9, 8)}${HINT}`
+        // The token-stop breakdown (#94: a stop says why it fired). Numbers are
+        // pinned here; the wording itself is asserted in budget-and-interrupt.
+        + tokenBudgetNote({ spent: 26, max: 25, calls: 9, lastPromptTokens: 8 }),
     );
   } finally {
     setEnv({ ORBLOOP_MAX_STEPS: undefined, ORBLOOP_TURN_MAX_TOKENS: undefined, ORBLOOP_TURN_TIMEOUT_MS: undefined, ORBLOOP_LLM_TIMEOUT_MS: undefined });
@@ -305,9 +311,9 @@ test("the post-step stop notice is printed on the terminal, not only sent to the
   assert.ok(printed.includes(notice), `the terminal must print the same notice as the event carrier, got: "${printed}"`);
   // The three pieces that were invisible on screen: the English reason with its
   // step denominator, the tool calls the stop dropped, and the counters.
-  assert.match(printed, /token budget exceeded \(30\/25\) at step 3\/50/);
+  assert.match(printed, /token budget exceeded \(26\/25\) at step 9\/50/);
   assert.match(printed, /1 个工具调用未执行（read）/);
-  assert.match(printed, /循环步数 3 \/ LLM 回复 3 次 \/ 工具调用 2 个/);
+  assert.match(printed, /循环步数 9 \/ LLM 回复 9 次 \/ 工具调用 8 个/);
 });
 
 test("the pre-step stop notice is printed on the terminal too", async () => {
@@ -351,13 +357,13 @@ test("the stop notice reaches the terminal with no engine sink attached at all",
     setEnv({ ORBLOOP_MAX_STEPS: undefined, ORBLOOP_TURN_MAX_TOKENS: undefined, ORBLOOP_TURN_TIMEOUT_MS: undefined, ORBLOOP_LLM_TIMEOUT_MS: undefined });
   }
   const expected = turnStopNotice({
-    reason: "token budget exceeded (30/25)", steps: 3, maxSteps: 50, phase: "post", llmCalls: 3, toolCalls: 2, pendingTools: ["read"],
-  });
+    reason: "token budget exceeded (26/25)", steps: 9, maxSteps: 50, phase: "post", llmCalls: 9, toolCalls: 8, pendingTools: ["read"],
+  }) + tokenBudgetNote({ spent: 26, max: 25, calls: 9, lastPromptTokens: 8 });
   const printed = screen.text().split("\n").find((l) => l.includes("本轮已停止")) ?? "";
   assert.ok(printed.includes(expected), `no engine sink, yet the terminal must carry the whole notice; got: "${printed}"`);
-  assert.match(printed, /token budget exceeded \(30\/25\) at step 3\/50/);
+  assert.match(printed, /token budget exceeded \(26\/25\) at step 9\/50/);
   assert.match(printed, /1 个工具调用未执行（read）/);
-  assert.match(printed, /循环步数 3 \/ LLM 回复 3 次 \/ 工具调用 2 个/);
+  assert.match(printed, /循环步数 9 \/ LLM 回复 9 次 \/ 工具调用 8 个/);
 });
 
 test("post-step stop with no tool calls says nothing was left unexecuted", async () => {
@@ -373,7 +379,8 @@ test("post-step stop with no tool calls says nothing was left unexecuted", async
     try { await seam.queryLoop("spend tokens once"); } finally { chat.stop(); }
     assert.equal(
       stopNoticeOf(chat.messages),
-      `本轮已停止：token budget exceeded (10/5) at step 1/50；模型回复已产出，本轮没有待执行的工具调用；${counts(1, 1, 0)}${HINT}`,
+      `本轮已停止：token budget exceeded (10/5) at step 1/50；模型回复已产出，本轮没有待执行的工具调用；${counts(1, 1, 0)}${HINT}`
+        + tokenBudgetNote({ spent: 10, max: 5, calls: 1, lastPromptTokens: 8 }),
     );
   } finally {
     setEnv({ ORBLOOP_MAX_STEPS: undefined, ORBLOOP_TURN_MAX_TOKENS: undefined, ORBLOOP_TURN_TIMEOUT_MS: undefined, ORBLOOP_LLM_TIMEOUT_MS: undefined });
