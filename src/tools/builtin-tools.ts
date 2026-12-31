@@ -528,7 +528,9 @@ PATH RULES: literal write/delete targets named in the command are checked with t
 same rules the file tools use. Refused: system paths, .git/.orbloop/.claude/.env*,
 ~/.ssh, out-of-workspace targets, and \`rm -rf node_modules\` / deleting the workspace
 root (use the rm tool for those — it asks for one separate confirmation). Ordinary
-subdirectories (dist/, build/, tmp/) are still yours to delete.`,
+subdirectories (dist/, build/, tmp/) are still yours to delete. Only the paths the
+command NAMES count: variables, \`$( )\`, globs, xargs and scripts are never refused
+for their paths — they get one "not checked" line. This is a guard, not a sandbox.`,
     parameters: [
       { name: "command", type: T, required: true, description: "Shell command or pipeline to execute" },
       { name: "cwd", type: T, required: false, description: "Working directory (default: project root)" },
@@ -562,11 +564,15 @@ subdirectories (dist/, build/, tmp/) are still yours to delete.`,
       // so the literal ones are judged the same way. It uses the guards' pure
       // DECISION only — guardWrite would ask "may I write outside the workspace?"
       // right after this tool's own approval prompt, and the answer would arrive
-      // as a denial anyway. Out-of-workspace targets are refused here instead.
+      // as a denial anyway. Out-of-workspace targets the command NAMES are refused
+      // here instead; whatever it computes at run time only gets the gap line.
       const pathGate = judgeBashCommand(cmd, cwd);
       const pathGap = pathGate.gaps.length > 0 ? formatBashPathGap(pathGate.gaps) : "";
+      // A delete the gate could not verify goes on the FIRST line (#112): at the
+      // end of a long output it reads as ordinary chatter, not as "unverified".
+      const deleteGate = pathGate.deleteGate ?? "";
       if (pathGate.deny) {
-        return { success: false, output: "", error: pathGap ? `${pathGate.deny}\n${pathGap}` : pathGate.deny };
+        return { success: false, output: "", error: [deleteGate, pathGate.deny, pathGap].filter(Boolean).join("\n") };
       }
 
       return new Promise((resolve) => {
@@ -758,7 +764,8 @@ subdirectories (dist/, build/, tmp/) are still yours to delete.`,
           if (pathGap) parts.push(pathGap);
 
           const description = desc !== cmd.slice(0, 60) ? `[${desc}]\n` : "";
-          const fullOutput = description + parts.join("\n");
+          const body = description + parts.join("\n");
+          const fullOutput = deleteGate ? `${deleteGate}\n${body}` : body;
           const success = !timedOut && !killedByUser && verdict.kind !== "failure" && !crash;
           // Always include full output (stdout + stderr) so the LLM can diagnose failures
           resolve({

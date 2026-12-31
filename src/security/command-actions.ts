@@ -23,6 +23,9 @@ import {
   getWorkspaceRoot,
   getAllowedWriteRoots,
   isSystemWriteBlockedNormalized,
+  PROTECTED_DELETE_SEGMENTS,
+  PROTECTED_WRITE_SEGMENTS,
+  PROTECTED_WRITE_PREFIXES,
 } from "./paths.js";
 import { isSecretPath } from "./secrets.js";
 
@@ -198,7 +201,7 @@ const GIT_MAY_DELETE_SUBS = new Set([
 
 /** Deletion verbs: write intent + BEFORE/AFTER snapshot (mtime-only post-scan
  *  can never see a removed file). */
-const DELETE_VERBS = new Set(["rm", "unlink", "rmdir", "rimraf", "del", "erase", "rd", "remove-item", "ri"]);
+const DELETE_VERBS = new Set(["rm", "unlink", "rmdir", "rimraf", "del", "erase", "rd", "remove-item", "ri", "shred"]);
 
 function isFindDelete(args: string[]): boolean {
   if (args.includes("-delete")) return true;
@@ -313,6 +316,11 @@ function expandTarget(raw: string, home: string): { path?: string; unresolved?: 
   ];
   for (const [re, value] of replacements) t = t.replace(re, value);
   if (/[$%]/.test(t)) return { unresolved: true }; // unknown expansion
+  // Brace groups (`{dist,build}`, `{1..9}`) and extglob words (`@(a|b)`) are
+  // expansions this function does not perform. A comma list is expanded before
+  // it gets here (see `expandBraces`); whatever is left cannot be read
+  // statically, so it stays unknown instead of becoming a literal file name.
+  if (/\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(t) || /[@!+?*]\(/.test(t)) return { unresolved: true };
   return { path: t };
 }
 
@@ -332,33 +340,180 @@ function classifyResolvedPath(resolved: string, ctx: Required<Pick<ActionContext
   return { zone: "outside", path: canon, raw: resolved };
 }
 
-function riskTarget(raw: string, cwd: string | null, ctx: Required<Pick<ActionContext, "workspaceRoot" | "home">>): TargetRisk {
-  const expanded = expandTarget(raw, ctx.home);
-  if (expanded.unresolved || expanded.path === undefined) return { zone: "unresolved", raw };
-  let target = expanded.path;
-  // Windows drive/UNC paths are absolute even when the analyzer runs on POSIX;
-  // they can never be inside a POSIX workspace → treat as outside (fail closed).
-  if (process.platform !== "win32" && (/^[A-Za-z]:[\\/]/.test(target) || /^\\\\/.test(target))) {
-    return { zone: "outside", raw };
-  }
-  // Globs: classify the directory prefix before the first wildcard segment.
-  if (/[*?[\]]/.test(target)) {
-    const parts = target.split(/[\\/]/);
-    const idx = parts.findIndex((p) => /[*?[\]]/.test(p));
-    if (idx < 0) return { zone: "unresolved", raw };
-    const base = parts.slice(0, idx).join("/");
-    if (!base) {
-      if (!cwd) return { zone: "unresolved", raw };
-      target = cwd;
-    } else {
-      target = isAbsolute(base) ? base : cwd ? resolve(cwd, base) : "";
+const WILDCARD = /[*?[\]]/;
+
+/** A wildcard with no literal alphanumerics (`*`, `*.*`, `.*`) narrows nothing —
+ *  it matches every entry of its directory. `*.log` / `build-*` do narrow. */
+function matchesEveryEntry(segment: string): boolean {
+  if (!WILDCARD.test(segment)) return false;
+  return !/[A-Za-z0-9_]/.test(segment.replace(/[*?[\]]/g, ""));
+}
+
+/** Names a wildcard must not be able to walk around: the same metadata /
+ *  dependency segments `deleteVerdict()` refuses. */
+const GLOB_GUARDED_NAMES: readonly string[] = [...new Set([...PROTECTED_WRITE_SEGMENTS, ...PROTECTED_DELETE_SEGMENTS])];
+
+/** One path segment as a regex: `*` → any run, `?` → one char, `[a-z]` → class.
+ *  Segments carry no `/`, so `*` can never cross a directory boundary. */
+function segmentGlobRegExp(glob: string): RegExp {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*") { re += ".*"; continue; }
+    if (ch === "?") { re += "."; continue; }
+    if (ch === "[") {
+      const end = glob.indexOf("]", i + 1);
+      if (end > i + 1) {
+        re += `[${glob.slice(i + 1, end).replace(/^!/, "^")}]`;
+        i = end;
+        continue;
+      }
     }
-    if (!target) return { zone: "unresolved", raw };
-  } else if (!isAbsolute(target)) {
-    if (!cwd) return { zone: "unresolved", raw };
-    target = resolve(cwd, target);
+    re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
-  return classifyResolvedPath(target, ctx);
+  return new RegExp(`^${re}$`, "i");
+}
+
+/** The guarded name a path segment could resolve to. A wildcard is MATCHED
+ *  against the guarded names themselves — `*modules`, `*node_modules*` and
+ *  `[a-z]*` all resolve to `node_modules`, `.env*` to `.env` — instead of being
+ *  read by its literal head only (issue #112 review). A segment that matches
+ *  every entry (`*`, `.*`, `*.*`) says nothing about which name it lands on and
+ *  is left to the caller's directory rule. */
+function guardedNameFor(segment: string): string | null {
+  if (!segment) return null;
+  if (!WILDCARD.test(segment)) {
+    // Literal segment: exactly a guarded name, or its protected prefix form
+    // (`.env.local`), the same two rules `deleteVerdict()` applies.
+    const lower = segment.toLowerCase();
+    if (GLOB_GUARDED_NAMES.includes(lower)) return lower;
+    for (const prefix of PROTECTED_WRITE_PREFIXES) {
+      if (!lower.startsWith(prefix)) continue;
+      const owner = GLOB_GUARDED_NAMES.find((name) => prefix.startsWith(name));
+      if (owner) return owner;
+    }
+    return null;
+  }
+  if (matchesEveryEntry(segment)) return null;
+  const re = segmentGlobRegExp(segment);
+  for (const name of GLOB_GUARDED_NAMES) if (re.test(name)) return name;
+  return null;
+}
+
+/** What one delete operand statically means: the literal path, the directory a
+ *  wildcard starts from (all a static gate can judge), or why it stays unknown.
+ *  Shared by the recursive-delete risk table below and by the bash delete gate
+ *  (`scanDeleteTargets`), so `rm -rf node_modules/*` is read one way only. */
+interface StaticOperand {
+  /** Absolute path the operand names (for a glob: its static prefix). */
+  path?: string;
+  /** `path` is a wildcard's static prefix, not the operand itself. */
+  glob: boolean;
+  /** Glob matching every entry of its directory (`*`, `*.*`, `.*`). */
+  matchesAll: boolean;
+  /** The glob narrows to ordinary entries: one segment, some literal text, and
+   *  no directory-level wildcard (`*.log` yes; a bare star, a trailing slash or
+   *  a wildcard directory segment no). */
+  narrowed: boolean;
+  /** Why the operand cannot be judged statically. */
+  unresolved?: string;
+  /** Windows drive/UNC path seen from POSIX: never inside a POSIX workspace. */
+  foreign?: boolean;
+}
+
+function staticOperand(raw: string, cwd: string | null, home: string): StaticOperand {
+  const expanded = expandTarget(raw, home);
+  if (expanded.unresolved || expanded.path === undefined) {
+    return { glob: false, matchesAll: false, narrowed: false, unresolved: `目标在运行时才知道（展开/替换）：${raw}` };
+  }
+  const target = expanded.path;
+  // Windows drive/UNC paths are absolute even when the analyzer runs on POSIX;
+  // they can never be inside a POSIX workspace → outside (fail closed).
+  if (process.platform !== "win32" && (/^[A-Za-z]:[\\/]/.test(target) || /^\\\\/.test(target))) {
+    return { path: target, glob: false, matchesAll: false, narrowed: false, foreign: true };
+  }
+  if (!WILDCARD.test(target)) {
+    if (isAbsolute(target)) return { path: target, glob: false, matchesAll: false, narrowed: false };
+    if (!cwd) return { glob: false, matchesAll: false, narrowed: false, unresolved: `相对路径没有基准目录：${raw}` };
+    return { path: resolve(cwd, target), glob: false, matchesAll: false, narrowed: false };
+  }
+  // Globs: the judgeable part is the directory before the first wildcard segment;
+  // everything from there on is the pattern that has to be reasoned about.
+  const parts = target.split(/[\\/]/);
+  const idx = parts.findIndex((p) => WILDCARD.test(p));
+  if (idx < 0) return { glob: false, matchesAll: false, narrowed: false, unresolved: `无法解析通配符：${raw}` };
+  const base = parts.slice(0, idx).join("/");
+  const dir = base ? (isAbsolute(base) ? base : cwd ? resolve(cwd, base) : "") : (cwd ?? "");
+  if (!dir) return { glob: true, matchesAll: false, narrowed: false, unresolved: `通配符没有基准目录：${raw}` };
+  const pattern = parts.slice(idx);
+  // Guarded names are looked for in EVERY pattern segment, not just the last one:
+  // `packages/*/node_modules` and `src/*/.env*` are as protected as `node_modules`.
+  for (const segment of pattern) {
+    const guarded = guardedNameFor(segment);
+    if (guarded) return { path: resolve(dir, guarded), glob: true, matchesAll: false, narrowed: false };
+  }
+  const matchesAll = pattern.length === 1 && matchesEveryEntry(pattern[0]);
+  // Narrowed = matches files, not a directory tree: one non-empty segment with
+  // literal text in it (`*.log`). `*/`, `*`, `*/*.log` stay directory-level.
+  const narrowed = pattern.length === 1 && pattern[0] !== "" && !matchesAll;
+  return { path: dir, glob: true, matchesAll, narrowed };
+}
+
+function riskTarget(raw: string, cwd: string | null, ctx: Required<Pick<ActionContext, "workspaceRoot" | "home">>): TargetRisk {
+  const op = staticOperand(raw, cwd, ctx.home);
+  if (op.unresolved || !op.path) return { zone: "unresolved", raw };
+  if (op.foreign) return { zone: "outside", raw };
+  return classifyResolvedPath(op.path, ctx);
+}
+
+/** Top-level comma split of a brace body; null when it has no comma — bash does
+ *  not expand `{x}` or `{1..3}` either. */
+function splitBraceAlternatives(body: string): string[] | null {
+  const out: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of body) {
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    if (ch === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  if (out.length === 0) return null;
+  out.push(cur);
+  return out;
+}
+
+/**
+ * Bash brace expansion, done statically: `{node_modules,dist}` → two words,
+ * nesting included (`.git{,.bak}` → `.git` + `.git.bak`).
+ *
+ * Without this the whole operand reached the gate as ONE literal path
+ * (`rm -rf {node_modules,dist}` was recorded as "one verified delete, zero
+ * gaps"), while bash expands it into two words first and deletes both — the
+ * silent pass the #112 review found. Operands bash would keep literal (no
+ * top-level comma, or an unbalanced brace) come back as written and are then
+ * reported as unverifiable by `expandTarget()`.
+ */
+function expandBraces(raw: string): string[] {
+  const open = raw.indexOf("{");
+  if (open < 0) return [raw];
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < raw.length; i++) {
+    if (raw[i] === "{") depth++;
+    else if (raw[i] === "}" && --depth === 0) { close = i; break; }
+  }
+  if (close < 0) return [raw]; // unbalanced → bash keeps it literal
+  const alternatives = splitBraceAlternatives(raw.slice(open + 1, close));
+  if (!alternatives) return [raw]; // `{x}` / `{1..3}`: bash does not expand it
+  // `{1..9}` / `{a..c}` inside a list are sequences: bash counts them out, so the
+  // words are not written on the command line at all → left to the unknown report.
+  if (alternatives.some((alt) => alt.includes(".."))) return [raw];
+  const prefix = raw.slice(0, open);
+  const suffix = raw.slice(close + 1);
+  const out: string[] = [];
+  for (const alt of alternatives) out.push(...expandBraces(prefix + alt + suffix));
+  return out;
 }
 
 interface DeleteSpec {
@@ -373,9 +528,16 @@ function deleteSpecFor(verb: string, args: string[], allTokens: string[]): Delet
   let recursive = false;
   let targets: string[] = [];
   let unresolvedOperands = false;
+  let label = v;
   if (v === "rm" || v === "unlink") {
     recursive = hasFlag(args, (t) => t === "--recursive" || /^-[^-]*[rR]/.test(t));
     targets = nonFlags(args);
+  } else if (v === "shred") {
+    // No -r: shred overwrites files (it cannot recurse into a directory). The
+    // gate used to carry this verb in its own list; it lives here now so there
+    // is only one delete ledger.
+    recursive = hasFlag(args, (t) => t === "--recursive" || /^-[^-]*[rR]/.test(t));
+    targets = nonFlags(args, 0, { skipValues: new Set(["-n", "-s", "--iterations", "--size"]) });
   } else if (v === "rimraf") {
     recursive = true;
     targets = nonFlags(args);
@@ -402,6 +564,25 @@ function deleteSpecFor(verb: string, args: string[], allTokens: string[]): Delet
       out.push(a);
     }
     targets = out;
+  } else if (v === "git") {
+    // `git clean` deletes untracked files: without a pathspec the target is the
+    // effective cwd (issue #112). `-n` is a dry run, and git itself refuses to
+    // clean without a force flag, so neither is a delete here.
+    const { sub, rest } = gitSubcommandArgs(args);
+    if (sub !== "clean") return null;
+    const cleanArgs = rest.slice(1);
+    if (cleanArgs.some((a) => a === "--dry-run" || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a))) return null;
+    // `-e <pattern>` is an exclude filter, not a pathspec.
+    const pathspecs = nonFlags(cleanArgs, 0, { skipValues: new Set(["-e", "--exclude"]) });
+    const forced = cleanArgs.some((a) => a === "--force" || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a));
+    if (pathspecs.length === 0 && !forced) return null;
+    // `git -C <dir>` moves the directory clean works in: name it instead of
+    // assuming the command's own cwd.
+    const ci = args.indexOf("-C");
+    const workDir = ci >= 0 && args[ci + 1] ? `${args[ci + 1].replace(/[\\/]+$/, "")}/.` : ".";
+    recursive = true;
+    targets = pathspecs.length > 0 ? pathspecs : [workDir];
+    label = "git clean";
   } else if (v === "find") {
     const del = args.indexOf("-delete");
     const execIdx = args.findIndex((a) => a === "-exec" || a === "-execdir");
@@ -423,8 +604,20 @@ function deleteSpecFor(verb: string, args: string[], allTokens: string[]): Delet
   } else {
     return null;
   }
-  if (!recursive) return null;
-  return { recursive, targets, unresolvedOperands, label: v };
+  // Brace expansion first (#112 review): a brace-expanding shell hands the
+  // command one word per alternative, so every alternative is a real delete
+  // target and has to be judged on its own. The operand shown in a refusal is
+  // the expanded word — that is literally what the command receives. Where no
+  // shell expands it (cmd /c, PowerShell) the words do not exist, so reading
+  // them costs at most a refusal, never a missed delete.
+  const expanded: string[] = [];
+  for (const raw of targets) {
+    for (const variant of expandBraces(raw)) if (!expanded.includes(variant)) expanded.push(variant);
+  }
+  targets = expanded;
+  // Non-recursive deletes are still deletes: the risk table above only escalates
+  // recursive ones, while the bash delete gate judges every operand.
+  return { recursive, targets, unresolvedOperands, label };
 }
 
 function gitSubcommandArgs(args: string[]): { sub: string; rest: string[] } {
@@ -501,6 +694,9 @@ interface AnalyzeState {
   mtimePreserving: boolean;
   deletes: boolean;
   mayDelete: boolean;
+  /** Optional collector for the bash delete gate (#112): the same walk that
+   *  classifies risk also hands back every delete operand it saw. */
+  collectDelete?: (spec: DeleteSpec, cwd: string | null) => void;
 }
 
 function bumpIntent(state: AnalyzeState, intent: WriteIntent): void {
@@ -582,7 +778,7 @@ function analyzeTokens(tokensIn: string[], cwd: string | null, state: AnalyzeSta
       // stdin-derived targets are unknown: recursive deletes via xargs fail closed.
       const innerHead = basenameLower(inner[0]);
       const innerSpec = deleteSpecFor(innerHead, inner.slice(1), inner);
-      if (innerSpec) { analyzeDelete({ ...innerSpec, unresolvedOperands: true }, cwd, state); return cwd; }
+      if (innerSpec?.recursive) { analyzeDelete({ ...innerSpec, unresolvedOperands: true }, cwd, state); return cwd; }
       analyzeTokens(inner, cwd, state, { unresolvedOperands: true });
       return cwd;
     }
@@ -616,8 +812,10 @@ function analyzeTokens(tokensIn: string[], cwd: string | null, state: AnalyzeSta
     // Recursive deletes and path risk.
     const spec = deleteSpecFor(head, args, rest);
     if (spec) {
-      if (opts.unresolvedOperands) spec.unresolvedOperands = true;
-      analyzeDelete(spec, cwd, state);
+      // Runtime-produced targets (xargs, find -exec) stay on the gap ledger —
+      // one record per construct instead of a second ledger.
+      if (state.collectDelete && !opts.unresolvedOperands && !spec.unresolvedOperands) state.collectDelete(spec, cwd);
+      if (spec.recursive) analyzeDelete(opts.unresolvedOperands ? { ...spec, unresolvedOperands: true } : spec, cwd, state);
     }
     if (DELETE_VERBS.has(head.toLowerCase()) || (head.toLowerCase() === "find" && isFindDelete(args))) {
       bumpIntent(state, "write");
@@ -648,8 +846,8 @@ function analyzeString(command: string, cwd: string | null, state: AnalyzeState)
   }
 }
 
-/** Analyze a shell command string for recursive-delete path risk and write intent. */
-export function analyzeCommandActions(command: string, ctx: ActionContext = {}): ActionAnalysis {
+/** Fresh analysis state — shared by the risk analysis and the delete-target scan. */
+function initialState(ctx: ActionContext): { state: AnalyzeState; startCwd: string } {
   const workspaceRoot = ctx.workspaceRoot ?? getSelectedWorkspace() ?? getWorkspaceRoot();
   const home = ctx.home ?? homedir();
   // Paths passed to spawn() resolve relative cwd against process.cwd(); mirror
@@ -661,6 +859,12 @@ export function analyzeCommandActions(command: string, ctx: ActionContext = {}):
     intent: "none", depth: 0, ctx: { workspaceRoot, home }, home,
     hasSubshell: false, balanced: true, hasChain: false, unknownOutput: false, mtimePreserving: false, deletes: false, mayDelete: false,
   };
+  return { state, startCwd };
+}
+
+/** Analyze a shell command string for recursive-delete path risk and write intent. */
+export function analyzeCommandActions(command: string, ctx: ActionContext = {}): ActionAnalysis {
+  const { state, startCwd } = initialState(ctx);
   analyzeString(command, startCwd, state);
   if (state.hasSubshell && state.intent === "none") state.intent = "opaque";
   let snapshotMode: SnapshotMode;
@@ -675,6 +879,84 @@ export function analyzeCommandActions(command: string, ctx: ActionContext = {}):
     writeIntent: state.intent,
     snapshotMode,
   };
+}
+
+/** True when `path` IS a workspace root (the tree itself, not something in it). */
+function isWorkspaceRootPath(path: string): boolean {
+  const target = canonicalPath(path).replace(/[\\/]+/g, "/").toLowerCase();
+  for (const root of [getWorkspaceRoot(), getSelectedWorkspace()]) {
+    if (!root) continue;
+    if (target === canonicalPath(root).replace(/[\\/]+/g, "/").toLowerCase()) return true;
+  }
+  return false;
+}
+
+/** One delete operand, as the static gate can read it. */
+interface DeleteTarget {
+  /** The deleting command as written (`rm`, `rd`, `del`, `remove-item`, `find`,
+   *  `git clean` …) — used in the refusal. */
+  verb: string;
+  /** The operand as written on the command line (used in the refusal). */
+  raw: string;
+  /** Absolute path the deletion resolves to; for a glob, its static prefix. */
+  path?: string;
+  recursive: boolean;
+  /** `path` is a wildcard's static prefix, not the operand itself. */
+  glob: boolean;
+  /** The wildcard matches every entry under `path` (`*`, `*.*`, `.*`). */
+  matchesAll: boolean;
+  /** Windows drive/UNC path seen from POSIX (never inside the workspace). */
+  foreign?: boolean;
+}
+
+interface DeleteTargetScan {
+  targets: DeleteTarget[];
+  /** Delete operands written as wildcards — the matched FILES are still not on
+   *  the command line, so the gate keeps its glob gap for every one of them. */
+  globs: string[];
+  /** Deletions the static gate could not judge — the `[delete-gate]` line. */
+  unverified: string[];
+}
+
+/**
+ * THE delete-operand extraction (issue #112): every delete the command line
+ * names, with its static reading — the literal path, or the prefix a wildcard
+ * starts from. The recursive-delete risk table above and the bash path gate both
+ * consume this, so `rm -rf node_modules/*` is read one way only, and the gate
+ * feeds `judgeBashDeletePath()` instead of re-deriving a second list.
+ *
+ * Operands produced at runtime (`xargs rm`, `find -exec rm`) are NOT reported
+ * here: the gate's gap line is their single record, not a second ledger. Scripts
+ * (`sh clean.sh`, `npm run clean`) and other commands that may delete from code
+ * the command line does not show are out of scope for the same reason.
+ */
+export function scanDeleteTargets(command: string, ctx: ActionContext = {}): DeleteTargetScan {
+  const scan: DeleteTargetScan = { targets: [], globs: [], unverified: [] };
+  if (!command || !command.trim()) return scan;
+  const { state, startCwd } = initialState(ctx);
+  state.collectDelete = (spec: DeleteSpec, cwd: string | null): void => {
+    if (spec.targets.length === 0) return;
+    for (const raw of spec.targets) {
+      const op = staticOperand(raw, cwd, state.home);
+      if (op.unresolved || !op.path) {
+        scan.unverified.push(`${spec.label}：${op.unresolved ?? `无法判定 ${raw}`}`);
+        continue;
+      }
+      if (op.glob) scan.globs.push(raw);
+      // Only a NARROWED glob at the workspace root stays allowed (`rm -f *.log`,
+      // the #112 decision): it matches ordinary entries of the writable root.
+      // Everything else over the root is judged — `*`, `*/`, `*/*.log`,
+      // `[a-z]*`, `*modules`, and any glob that resolves to a guarded name.
+      if (op.glob && op.narrowed && isWorkspaceRootPath(op.path)) continue;
+      scan.targets.push({
+        verb: spec.label, raw, path: op.path, recursive: spec.recursive,
+        glob: op.glob, matchesAll: op.matchesAll,
+        ...(op.foreign ? { foreign: true } : {}),
+      });
+    }
+  };
+  analyzeString(command, startCwd, state);
+  return scan;
 }
 
 /** Precise "may write files" answer used to gate directory snapshots. */
