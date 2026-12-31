@@ -619,6 +619,15 @@ test("desktop renderer: the workspace label reads status.workspace.root only", (
   ok(appJs.includes("if (!text || state.busy || state.switching) return;"), "send is blocked while switching");
   ok(appJs.includes("state.viewEpoch = (state.viewEpoch || 0) + 1;"), "switch invalidates in-flight file views");
   ok(appJs.includes("if (!input.value.trim()) input.value = text;"), "a rejected send restores the prompt");
+  // Settings modal (model providers + API key): renderer talks only to /api/config,
+  // never renders model/server content with innerHTML, and never prints key values.
+  ok(appJs.includes("function openSettings()"), "settings modal entry exists");
+  ok(appJs.includes(`api("/api/config")`) && appJs.includes(`api("/api/config", { config:`), "settings read/write goes through /api/config");
+  ok(appJs.includes(`api("/api/config", { envVars: { [envVar]: value } })`), "API key is written via envVars only");
+  ok(!appJs.includes(".innerHTML"), "renderer does not use innerHTML");
+  const htmlForSettings = readFileSync(join(REPO_ROOT, "desktop", "renderer", "index.html"), "utf-8");
+  ok(htmlForSettings.includes(`id="open-settings"`), "sidebar has a settings button");
+  ok(htmlForSettings.includes(`id="settings-root"`), "settings modal root exists");
 
   const html = readFileSync(join(REPO_ROOT, "desktop", "renderer", "index.html"), "utf-8");
   ok(/id="switch-workspace"[^>]*hidden/.test(html), "the switch starts hidden and is enabled by the Electron shell");
@@ -630,4 +639,122 @@ test("desktop renderer: the workspace label reads status.workspace.root only", (
   ok(main.includes(`ipcMain.handle("orbloop:pick-workspace", async () =>`), "the handler takes no renderer path");
   ok(main.includes(`properties: ["openDirectory"]`), "the native directory picker is used");
   ok(main.includes("switchWorkspace(picked.filePaths[0])"), "the picked path goes straight to the bridge");
+});
+
+test("desktop settings: config read/write is sanitized, key goes to workspace .env via envVars, engine restarts on the same session", { timeout: 240_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "ouro-desktop-settings-"));
+  const home = join(root, "data");
+  const work = join(root, "work");
+  mkdirSync(join(work, ".orbloop"), { recursive: true });
+  writeFileSync(join(work, ".orbloop", "config.yaml"), [
+    "version: 1",
+    "providers:",
+    "  - name: deepseek",
+    "    type: openai",
+    '    apiKey: "${DEEPSEEK_API_KEY}"',
+    "    baseUrl: https://api.deepseek.com",
+    "    models: [deepseek-v4-flash, deepseek-v4-pro]",
+    "  - name: legacy",
+    "    type: openai",
+    "    apiKey: sk-literal-secret-should-not-leak-0123456789",
+    "    baseUrl: https://example.com/v1",
+    "    models: [m1]",
+    "modelOverrides:",
+    "  builtin:coordinator:",
+    "    provider: deepseek",
+    "    model: deepseek-v4-flash",
+    "",
+  ].join("\n"), "utf-8");
+  let desktop;
+  try {
+    desktop = await createDesktopServer({
+      workspace: work, port: 0,
+      env: {
+        ORBLOOP_DATA_HOME: home,
+        ORBLOOP_TEST: "1",
+        ORBLOOP_TEST_PROVIDER_MODULE: join(ROOT, "tests2", "helpers", "engine-protocol-provider.ts"),
+        DEEPSEEK_API_KEY: "sk-test-isolated-not-a-real-key",
+      },
+    });
+
+    // GET: renderer-safe config only; literal key never leaves the engine/bridge.
+    const got = await api(desktop, "/api/config");
+    assert.equal(got.status, 200);
+    assert.equal(got.data.ok, true);
+    const rawGot = JSON.stringify(got.data);
+    assert.equal(rawGot.includes("sk-literal-secret-should-not-leak"), false, "literal provider key must never be returned");
+    const deepseek = got.data.config.providers.find((p) => p.name === "deepseek");
+    assert.equal(deepseek.apiKeyEnv, "DEEPSEEK_API_KEY");
+    assert.equal("apiKey" in deepseek, false, "only the env reference is exposed");
+    const legacy = got.data.config.providers.find((p) => p.name === "legacy");
+    assert.equal(legacy.hasLiteralApiKey, true);
+    assert.equal(legacy.apiKeyEnv, "");
+    assert.equal(got.data.keyStatus.DEEPSEEK_API_KEY.inProcessEnv, true);
+    assert.match(got.data.paths.envPath, /\.env$/);
+
+    // Seed a session so the restart can be checked to keep the same id.
+    const from = desktop.bridge.events.length;
+    const sid = await desktop.bridge.query("seed before settings");
+    await desktop.bridge.waitFor((e) => e.type === "done" && e.id === sid, { from, timeoutMs: 60_000, label: "seed done" });
+    const firstSession = desktop.bridge.sessionId;
+    assert.ok(firstSession);
+
+    // POST: switch provider/model + write a new key to the workspace .env only.
+    const newKey = "sk-new-settings-key-0123456789";
+    const saved = await api(desktop, "/api/config", {
+      config: {
+        providers: [
+          { name: "deepseek", type: "openai", baseUrl: "https://api.deepseek.com", apiKeyEnv: "DEEPSEEK_API_KEY", models: ["deepseek-v4-flash", "deepseek-v4-pro"] },
+          { name: "openai", type: "openai", baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", models: ["gpt-test"] },
+          { name: "legacy", type: "openai", baseUrl: "https://example.com/v1", apiKeyEnv: "", models: ["m1"] },
+        ],
+        modelOverrides: {
+          "builtin:coordinator": { provider: "openai", model: "gpt-test" },
+          Worker: { provider: "deepseek", model: "deepseek-v4-pro" },
+        },
+      },
+      envVars: { OPENAI_API_KEY: newKey },
+    });
+    assert.equal(saved.status, 200, `save should succeed: ${JSON.stringify(saved.data)}`);
+    assert.equal(JSON.stringify(saved.data).includes(newKey), false, "the key value must not be echoed back");
+    assert.equal(JSON.stringify(saved.data).includes("sk-literal-secret-should-not-leak"), false, "literal key must not be echoed back");
+    assert.equal(saved.data.snapshot.sessionId, firstSession, "restart keeps the same session via continue");
+    assert.equal(saved.data.config.providers.some((p) => p.name === "openai" && p.apiKeyEnv === "OPENAI_API_KEY"), true);
+    assert.equal(saved.data.keyStatus.OPENAI_API_KEY.inEnvFile, true);
+    assert.equal(saved.data.keyStatus.OPENAI_API_KEY.inProcessEnv, true, "bridge.env pins the new key over any inherited env");
+    assert.equal(saved.data.config.model.model, "gpt-test");
+
+    // On disk: .orbloop/config.yaml got the new provider/model; .env got the key;
+    // the untouched literal provider key was preserved (not wiped by the empty field).
+    const cfgYaml = readFileSync(join(work, ".orbloop", "config.yaml"), "utf-8");
+    assert.match(cfgYaml, /name: openai/);
+    assert.match(cfgYaml, /apiKey: ["']?\$\{OPENAI_API_KEY\}["']?/);
+    assert.match(cfgYaml, /sk-literal-secret-should-not-leak-0123456789/, "legacy literal key is preserved when apiKeyEnv is left blank");
+    assert.match(cfgYaml, /provider: openai/);
+    assert.match(cfgYaml, /model: gpt-test/);
+    const envText = readFileSync(join(work, ".env"), "utf-8");
+    assert.match(envText, new RegExp(`^OPENAI_API_KEY=${newKey}$`, "m"));
+    assert.equal(existsSync(join(home, ".env")), false, "no user-level .env is written");
+    assert.equal(existsSync(join(home, ".orbloop", "config.yaml")), false, "no user-level config is written");
+
+    // The restarted engine still answers (test provider) under the new config.
+    const from2 = desktop.bridge.events.length;
+    const sid2 = await desktop.bridge.query("after settings");
+    await desktop.bridge.waitFor((e) => e.type === "done" && e.id === sid2, { from: from2, timeoutMs: 60_000, label: "post-settings done" });
+
+    // Validation: bad env names/values and invalid providers are 400 and write nothing.
+    const envBefore = readFileSync(join(work, ".env"), "utf-8");
+    const badName = await api(desktop, "/api/config", { envVars: { "BAD-NAME": "x" } });
+    assert.equal(badName.status, 400);
+    const badValue = await api(desktop, "/api/config", { envVars: { OPENAI_API_KEY: "a\nINJECTED=1" } });
+    assert.equal(badValue.status, 400);
+    const emptyProviders = await api(desktop, "/api/config", { config: { providers: [] } });
+    assert.equal(emptyProviders.status, 400);
+    const badUrl = await api(desktop, "/api/config", { config: { providers: [{ name: "x", type: "openai", baseUrl: "javascript:alert(1)", apiKeyEnv: "X_KEY", models: [] }], modelOverrides: {} } });
+    assert.equal(badUrl.status, 400);
+    assert.equal(readFileSync(join(work, ".env"), "utf-8"), envBefore, "rejected writes must not touch .env");
+  } finally {
+    try { await desktop?.close(); } catch { /* cleanup */ }
+    cleanupDir(root);
+  }
 });

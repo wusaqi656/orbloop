@@ -4,7 +4,8 @@ import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSpawnOptions, engineEntryPath, tsxCliPath } from "../bin/launch.js";
 import { checkWorkspaceChoice, sameWorkspacePath } from "../bin/workspace-choice.js";
@@ -14,6 +15,151 @@ export const DESKTOP_DIR = resolve(fileURLToPath(new URL(".", import.meta.url)))
 export const REPO_ROOT = resolve(DESKTOP_DIR, "..");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---- settings helpers (model providers + API key) ---------------------------
+// The renderer never receives literal API keys and never writes keys into
+// config.yaml: a provider's key is always a `${ENV_VAR}` reference, and the key
+// value itself is written to the workspace .env through the engine's existing
+// config_set envVars path (private-file permissions, current workspace only).
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SETTINGS_AGENTS = ["builtin:coordinator", "Worker", "Specialist"];
+const PROVIDER_TYPES = ["openai", "deepseek", "anthropic"];
+
+/** Validate the envVars map accepted by POST /api/config. Returns a clean copy or throws. */
+export function validateEnvVars(envVars) {
+  if (envVars === undefined || envVars === null) return null;
+  if (typeof envVars !== "object" || Array.isArray(envVars)) throw new Error("invalid envVars: must be an object");
+  const out = {};
+  for (const [k, raw] of Object.entries(envVars)) {
+    if (typeof k !== "string" || !ENV_KEY_RE.test(k)) throw new Error(`invalid env var name: ${String(k).slice(0, 40)}`);
+    if (typeof raw !== "string") throw new Error(`invalid env var value for ${k}: must be a string`);
+    const v = raw.trim();
+    if (!v) throw new Error(`invalid env var value for ${k}: empty`);
+    if (/[\r\n\0]/.test(raw)) throw new Error(`invalid env var value for ${k}: newline or control character not allowed`);
+    if (v.length > 4096) throw new Error(`invalid env var value for ${k}: too long`);
+    out[k] = v;
+  }
+  return out;
+}
+
+function parseEnvKeyNames(file) {
+  const names = new Set();
+  try {
+    if (!existsSync(file)) return names;
+    for (const line of readFileSync(file, "utf-8").split(/\r?\n/)) {
+      const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+      if (m) names.add(m[1]);
+    }
+  } catch { /* unreadable .env = no keys */ }
+  return names;
+}
+
+/** Renderer-safe view of the effective config (no literal keys, no unrelated secrets). */
+export function sanitizeConfigForUi(config) {
+  const c = config && typeof config === "object" ? config : {};
+  const providers = (Array.isArray(c.providers) ? c.providers : []).filter((p) => p && typeof p === "object").map((p) => {
+    const apiKey = String(p.apiKey ?? "").trim();
+    const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(apiKey);
+    return {
+      name: String(p.name ?? ""),
+      type: String(p.type ?? "openai"),
+      baseUrl: String(p.baseUrl ?? ""),
+      models: Array.isArray(p.models) ? p.models.map((x) => String(x)) : [],
+      apiKeyEnv: m ? m[1] : "",
+      hasLiteralApiKey: !m && apiKey.length > 0,
+    };
+  });
+  const model = c.model && typeof c.model === "object"
+    ? { provider: String(c.model.provider ?? ""), model: String(c.model.model ?? ""), apiKeyEnv: String(c.model.apiKeyEnv ?? "") }
+    : null;
+  const modelOverrides = {};
+  if (c.modelOverrides && typeof c.modelOverrides === "object") {
+    for (const [id, o] of Object.entries(c.modelOverrides)) {
+      if (!o || typeof o !== "object") continue;
+      modelOverrides[id] = {
+        provider: String(o.provider ?? ""),
+        model: String(o.model ?? ""),
+        ...(Number.isFinite(Number(o.temperature)) ? { temperature: Number(o.temperature) } : {}),
+        ...(Number.isFinite(Number(o.maxTokens)) ? { maxTokens: Number(o.maxTokens) } : {}),
+      };
+    }
+  }
+  return { providers, model, modelOverrides };
+}
+
+/**
+ * Turn the renderer's settings draft into a config_set patch. Existing literal
+ * keys are preserved (never echoed, never overwritten by an empty field); a
+ * provider with apiKeyEnv becomes a `${ENV_VAR}` reference.
+ */
+export function buildSettingsConfigPatch(incoming, currentConfig) {
+  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) throw new Error("invalid config: must be an object");
+  const current = currentConfig && typeof currentConfig === "object" ? currentConfig : {};
+  const oldProviders = Array.isArray(current.providers) ? current.providers : [];
+  const rawProviders = Array.isArray(incoming.providers) ? incoming.providers : oldProviders;
+  const seen = new Set();
+  const providers = rawProviders.map((p, i) => {
+    if (!p || typeof p !== "object") throw new Error(`invalid provider at index ${i}`);
+    const name = String(p.name ?? "").trim();
+    if (!name) throw new Error(`invalid provider at index ${i}: name is required`);
+    if (seen.has(name)) throw new Error(`invalid provider: duplicate name ${name}`);
+    seen.add(name);
+    const type = String(p.type ?? "openai").trim();
+    if (!PROVIDER_TYPES.includes(type)) throw new Error(`unsupported provider type: ${type}`);
+    const baseUrl = String(p.baseUrl ?? "").trim();
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) throw new Error(`invalid baseUrl for ${name}: must start with http:// or https://`);
+    const envName = String(p.apiKeyEnv ?? "").trim();
+    if (envName && !ENV_KEY_RE.test(envName)) throw new Error(`invalid env var name for ${name}: ${envName.slice(0, 40)}`);
+    const old = oldProviders.find((x) => x && x.name === name) || oldProviders[i] || {};
+    let apiKey;
+    if (envName) apiKey = "${" + envName + "}";
+    else if (old.apiKey) apiKey = String(old.apiKey); // preserve existing literal/${VAR} when left blank
+    else apiKey = "";
+    const models = Array.isArray(p.models)
+      ? [...new Set(p.models.map((x) => String(x).trim()).filter(Boolean))]
+      : (Array.isArray(old.models) ? old.models.map(String) : []);
+    return { name, type, baseUrl: baseUrl || String(old.baseUrl || ""), apiKey, models };
+  });
+  if (providers.length === 0) throw new Error("invalid config: at least one provider is required");
+
+  const modelOverrides = {};
+  const incomingOverrides = incoming.modelOverrides && typeof incoming.modelOverrides === "object" && !Array.isArray(incoming.modelOverrides) ? incoming.modelOverrides : {};
+  const oldOverrides = current.modelOverrides && typeof current.modelOverrides === "object" ? current.modelOverrides : {};
+  for (const id of SETTINGS_AGENTS) {
+    const o = incomingOverrides[id];
+    if (!o || typeof o !== "object") continue;
+    const provider = String(o.provider ?? "").trim();
+    const model = String(o.model ?? "").trim();
+    if (!provider || !model) continue;
+    if (!providers.some((p) => p.name === provider)) throw new Error(`invalid model override for ${id}: unknown provider ${provider}`);
+    const base = oldOverrides[id] && typeof oldOverrides[id] === "object" ? oldOverrides[id] : {};
+    const next = { ...base, provider, model };
+    if (Number.isFinite(Number(o.temperature))) next.temperature = Math.max(0, Math.min(2, Number(o.temperature)));
+    if (Number.isFinite(Number(o.maxTokens))) next.maxTokens = Math.max(1, Math.min(2_000_000, Math.round(Number(o.maxTokens))));
+    modelOverrides[id] = next;
+  }
+  // keep existing overrides for agents not sent by the UI (e.g. custom agent ids)
+  for (const [id, o] of Object.entries(oldOverrides)) {
+    if (!(id in modelOverrides) && !SETTINGS_AGENTS.includes(id)) modelOverrides[id] = o;
+  }
+
+  const currentModel = current.model && typeof current.model === "object" ? current.model : {};
+  const model = { ...currentModel };
+  const coord = modelOverrides["builtin:coordinator"];
+  if (coord) {
+    model.provider = coord.provider;
+    model.model = coord.model;
+    const cp = providers.find((p) => p.name === coord.provider);
+    const m = cp && /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(String(cp.apiKey || ""));
+    if (m) model.apiKeyEnv = m[1];
+  } else if (providers[0]) {
+    model.provider = providers[0].name;
+    if (!model.model || !providers[0].models.includes(model.model)) model.model = providers[0].models[0] || model.model || "";
+    const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(String(providers[0].apiKey || ""));
+    if (m) model.apiKeyEnv = m[1];
+  }
+  return { providers, modelOverrides, model };
+}
 
 /**
  * Resolve the selected workspace and prove it can BE the engine's cwd.
@@ -430,5 +576,95 @@ export class EngineBridge extends EventEmitter {
     if (!ev.ok) throw new Error(ev.error || "session_delete failed");
     await this.refreshSessions().catch(() => {});
     return ev;
+  }
+
+  // ---- settings: model/providers + API key ----------------------------------
+
+  configPaths() {
+    return {
+      workspace: this.workspace,
+      configPath: join(this.workspace, ".orbloop", "config.yaml"),
+      envPath: join(this.workspace, ".env"),
+    };
+  }
+
+  /** Key presence for every provider env reference — names only, never values. */
+  keyStatusFor(safeConfig) {
+    const names = new Set();
+    for (const p of (safeConfig && safeConfig.providers) || []) if (p.apiKeyEnv) names.add(p.apiKeyEnv);
+    if (safeConfig && safeConfig.model && safeConfig.model.apiKeyEnv) names.add(safeConfig.model.apiKeyEnv);
+    const fileNames = parseEnvKeyNames(join(this.workspace, ".env"));
+    const out = {};
+    for (const name of names) {
+      out[name] = {
+        inEnvFile: fileNames.has(name),
+        // The child env is {...process.env, ...this.env}; a launcher-provided key
+        // wins over .env at engine boot, so report it separately.
+        inProcessEnv: !!(this.env?.[name] ?? process.env[name]),
+      };
+    }
+    return out;
+  }
+
+  async configGet() {
+    const ev = await this.request({ cmd: "config_get" }, (e) => e.type === "config", { timeoutMs: 10_000, label: "config_get" });
+    return ev.config;
+  }
+
+  async configSet(cmd) {
+    const from = this.events.length;
+    this.send({ cmd: "config_set", ...cmd });
+    const ev = await this.waitFor(
+      (e) => e.type === "config" || (e.type === "error" && /^config_set:/.test(String(e.message || ""))),
+      { from, timeoutMs: 20_000, label: "config_set" },
+    );
+    if (ev.type === "error") throw new Error(ev.message);
+    return ev.config;
+  }
+
+  /**
+   * Save settings (providers/model + optional API key env vars) and restart the
+   * engine with `continue <id>` so the same session/history is kept.
+   * The .env write goes through the engine's config_set envVars path (workspace
+   * only, private-file permissions); new values are also pinned in this.env so
+   * they win over any inherited launcher environment variable on restart.
+   */
+  async applySettings({ config, envVars } = {}) {
+    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.busy) throw new Error("A query is running. Cancel it before changing settings.");
+    const cleanEnv = validateEnvVars(envVars);
+    const current = await this.configGet();
+    const patch = config && typeof config === "object" ? buildSettingsConfigPatch(config, current) : {};
+    if (!patch || Object.keys(patch).length === 0) {
+      if (!cleanEnv) throw new Error("invalid config: nothing to save");
+    }
+    const previousEnv = {};
+    if (cleanEnv) {
+      for (const k of Object.keys(cleanEnv)) previousEnv[k] = Object.prototype.hasOwnProperty.call(this.env, k) ? this.env[k] : undefined;
+      Object.assign(this.env, cleanEnv);
+    }
+    let saved;
+    try {
+      saved = await this.configSet({ config: patch, ...(cleanEnv ? { envVars: cleanEnv } : {}) });
+    } catch (err) {
+      // Roll back the in-memory env override if the engine rejected the write.
+      if (cleanEnv) {
+        for (const k of Object.keys(cleanEnv)) {
+          if (previousEnv[k] === undefined) delete this.env[k];
+          else this.env[k] = previousEnv[k];
+        }
+      }
+      throw err;
+    }
+    const sid = this.sessionId;
+    let snapshot;
+    try {
+      snapshot = await this.start({ sessionId: sid || null });
+    } catch (err) {
+      // The config was written; report the restart failure instead of hiding it.
+      throw new Error(`设置已写入，但重启引擎失败：${err?.message ?? err}`);
+    }
+    this.status = this.status || null;
+    return { snapshot, config: saved };
   }
 }
