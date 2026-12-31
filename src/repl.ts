@@ -115,6 +115,15 @@ import { getTurnLimits, turnLimitReason, normalizePendingToolName, turnStopNotic
 import { chargeTurnTokens, createTurnBudgetState, tokenBudgetNote } from "./runtime/turn-budget.js";
 import { repetitiveBlockedNotice, repetitiveRecoveryPrompt, repetitiveStopNotice } from "./runtime/turn-limits-extra.js";
 import {
+  firstLineOf,
+  noBodyTurnNotice,
+  shouldAnnounceSilentStep,
+  silentStepNotice,
+  silentStepThreshold,
+  type LastToolResult,
+  type TurnExitKind,
+} from "./runtime/turn-output.js";
+import {
   drainUserInterrupt,
   hasUserInterrupt,
   parkUserInterrupt,
@@ -898,6 +907,13 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
   // 17 model replies). These make the stop notice self-explanatory.
   let llmCalls = 0; // model replies this turn
   let toolCallCount = 0; // individual tool invocations that actually ran
+  // Issue #99: a turn may spend every step on tools and never say a word. These
+  // track that from the OUTPUT side only — nothing here changes #57's gate.
+  let silentSteps = 0; // consecutive model replies with no body text
+  const silentStepEvery = silentStepThreshold(); // ORBLOOP_SILENT_STEP_NOTICE, 0 = off
+  let lastToolResult: LastToolResult | null = null; // last ACT result (close-out line)
+  let turnExit: TurnExitKind = "completed"; // why the loop stopped (close-out line)
+  let turnLimitStop: string | null = null; // the hard-limit reason, when that is why
   let consecutiveEmptyTurns = 0; // Loop escape detection (issue #57)
   // Output cap for the NEXT call only; set by the empty-completion recovery.
   // Deliberately turn-local: writing runtimeState.coordMaxTok here would leak a
@@ -940,7 +956,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
 
   runtimeState.globalLoopAborted = false;
   while(true){
-    if(runtimeState.globalLoopAborted){ln(systemLine("Loop aborted by user", "warn"));break;}
+    if(runtimeState.globalLoopAborted){ln(systemLine("Loop aborted by user", "warn"));turnExit = "interrupted";break;}
     // Issue #3: the user typed something while this turn was running.
     // Surface it BEFORE the next model call: the model must answer the user
     // first instead of replaying its last tool call.
@@ -981,6 +997,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
       ln(systemLine(stopNotice, "error"));
       logEvent("TURN_LIMIT_EXCEEDED", { reason: stopReason, steps: stepNum, llmCalls, toolCalls: toolCallCount, pendingToolCalls: 0, elapsedMs: Date.now() - turnStartedAt, tokens: turnTokensSpent, costUsd: turnCostUsd, phase: "pre" });
       errToChat(stopNotice);
+      turnExit = "limit"; turnLimitStop = preLimit;
       break;
     }
     stepNum++;
@@ -1009,6 +1026,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
       const stopNotice = repetitiveStopNotice({ repeatCount: sameFp, fingerprint: lastFp, repeatLimit: REPEATED_TOOL_CALL_LIMIT, repeatedInPreviousTurn });
       ln(systemLine(stopNotice, "error"));
       errToChat(stopNotice);
+      turnExit = "loop_detected";
       break;
     }
     // Smart compaction: truncate old tool outputs when context is tight
@@ -1182,7 +1200,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
       // the bytes held before its first visible character.
       const heldTail = answerStreamEnd(answerStream);
       if (heldTail) p(heldTail);
-      if (model.aborted) { ln(systemLine("Interrupted", "warn")); break; }
+      if (model.aborted) { ln(systemLine("Interrupted", "warn")); turnExit = "interrupted"; break; }
       llmCalls++;
       const { turnText, toolCalls, turnUsage } = model;
       finalText += turnText;
@@ -1226,6 +1244,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
         ln(systemLine(stopNotice, "error"));
         logEvent("TURN_LIMIT_EXCEEDED", { reason: stopReason, steps: stepNum, llmCalls, toolCalls: toolCallCount, pendingToolCalls: pendingTools.length, elapsedMs: Date.now() - turnStartedAt, tokens: turnTokensSpent, costUsd: turnCostUsd, phase: "post" });
         errToChat(stopNotice);
+        turnExit = "limit"; turnLimitStop = postLimit;
         break;
       }
 
@@ -1253,6 +1272,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
             const abortNotice = emptyAbortNotice({ streak: consecutiveEmptyTurns, diagnostics: diag });
             ln(systemLine(abortNotice, "error"));
             errToChat(abortNotice);
+            turnExit = "empty_completion";
             break;
           }
           // Recovery starts on the FIRST empty reply: this retry gets a smaller
@@ -1285,6 +1305,28 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
       }
       consecutiveEmptyTurns = 0; sameRequestRetries = 0; shapeRecoveries = 0; continuationNudges = 0; // Reset on productive turn
 
+      // Issue #99: a step that only calls tools prints nothing of its own (text
+      // reaches the screen through onTextDelta alone). Every N consecutive silent
+      // steps, say what is running (tool + its target), which todo it serves, and
+      // what the previous result was — a local line, no model call, nothing added
+      // to the prompt. A step that DID speak resets the count, so a narrating
+      // model never sees this.
+      silentSteps = turnText.trim().length > 0 ? 0 : silentSteps + 1;
+      if (shouldAnnounceSilentStep(silentSteps, silentStepEvery)) {
+        const liveTodos = runtimeState.todoList ?? [];
+        const currentTodo = liveTodos.find((t) => t.status === "in_progress") ?? liveTodos.find((t) => t.status === "pending");
+        const notice = silentStepNotice({
+          step: stepNum,
+          silentSteps,
+          calls: toolCalls.map((tc: any) => ({ name: String(tc.name ?? ""), args: tc.args })),
+          todo: currentTodo?.content ?? null,
+          lastResult: lastToolResult,
+        });
+        ln(systemLine(notice, "info"));
+        errToChat(notice);
+        logEvent("SILENT_STEP", { step: stepNum, silentSteps, threshold: silentStepEvery, calls: toolCalls.map((tc: any) => String(tc.name ?? "")), todo: currentTodo?.content ?? "", llmCalls, toolCalls: toolCallCount, notice });
+      }
+
       // === ACT phase ===
       const firstFp = toolCalls.map((tc:any)=>`${tc.name}:${JSON.stringify(tc.args)}`).join("|");
       // Issue #95: the detector is turn-local, so "继续" gave the model a fresh
@@ -1311,6 +1353,7 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
         const blockedNotice = repetitiveBlockedNotice({ fingerprint: firstFp, repeatLimit: REPEATED_TOOL_CALL_LIMIT });
         ln(systemLine(blockedNotice, "error"));
         errToChat(blockedNotice);
+        turnExit = "loop_detected";
         break;
       }
       recentToolFingerprints.push(firstFp);
@@ -1374,6 +1417,29 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
         saveSessionState,
       });
       toolCallCount += toolCalls.length;
+      // Issue #99: the close-out and silent-step lines quote what the last tool
+      // actually said — its name, whether it worked, and the first line of the
+      // result (of the error when it failed). The text goes through the SAME
+      // sanitizer the tool box uses (control bytes, ANSI escapes, binary and
+      // truncation markers), so an external page's colour codes or garbage can
+      // never end up inside a line orbloop writes in its own voice.
+      const lastRun = batch.results[batch.results.length - 1];
+      if (lastRun) {
+        const lastAsked = toolCalls[toolCalls.length - 1];
+        const lastFqn = resolveToolFqn(String(lastAsked?.name ?? ""));
+        const raw = lastRun.success ? lastRun.output : lastRun.error ?? lastRun.output;
+        // ANSI sequences go out whole first (ESC + CSI/OSC), so a colour code
+        // leaves no "[31m" fragment behind; the shared sanitizer then handles
+        // control bytes, binary detection and truncation as it does for the box.
+        const noAnsi = String(raw ?? "")
+          .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+          .replace(/\x1b\][^\x07]*\x07/g, "");
+        lastToolResult = {
+          name: normalizePendingToolName(String(lastAsked?.name ?? "")),
+          success: !!lastRun.success,
+          firstLine: firstLineOf(sanitizeToolOutput(noAnsi, lastFqn, { args: lastAsked?.args })),
+        };
+      }
       // Explicit completion: the model called orbloop:finish_task. End the
       // turn now instead of spending another LLM call guessing from text.
       if (turn.finishRequested) {
@@ -1410,9 +1476,44 @@ async function queryLoop(input: string, opts?: { source?: "user" | "autonomous" 
 	      sameRequestRetries = recovery.sameRequestRetries;
 	      shapeRecoveries = recovery.shapeRecoveries;
 	      if (recovery.action === "continue") continue;
+	      // A user interrupt that surfaced as a provider error is not a failure
+	      // recovery giving up — the close-out must not tell the user otherwise.
+	      turnExit = recovery.aborted ? "interrupted" : "error";
 	      break;
 	    }
 	  }
+  // ---- Turn close-out (issue #99) -----------------------------------------
+  // Every way this loop can end is a `break` above (normal end, step/budget
+  // stop, empty-reply hard stop, give-up after error recovery, interrupt, loop
+  // stop), so this is the ONE closing point they all share. Exceptions thrown
+  // inside the body land in the `catch` above (it always breaks or continues),
+  // so a throwing tool cannot skip this line either; an exception thrown in the
+  // loop header before that `try` is a crash of the turn, not a turn ending.
+  // A turn with no body byte still gets one fixed line carrying its own numbers,
+  // so `Saved · orbloop continue …` never arrives as the first thing said.
+  // Local text: no model call, nothing appended to the conversation, so a silent
+  // turn cannot spend again just to explain itself.
+  if (finalText.trim().length === 0) {
+    const notice = noBodyTurnNotice({
+      steps: stepNum,
+      llmCalls,
+      toolCalls: toolCallCount,
+      lastResult: lastToolResult,
+      exit: turnExit,
+      limitReason: turnLimitStop,
+    });
+    ln(systemLine(notice, "warn"));
+    errToChat(notice);
+    logEvent("TURN_NO_BODY", {
+      exit: turnExit, steps: stepNum, llmCalls, toolCalls: toolCallCount,
+      lastTool: lastToolResult?.name ?? "", lastOk: lastToolResult?.success ?? null,
+      lastFirstLine: lastToolResult?.firstLine ?? "", limitReason: turnLimitStop,
+      // The sentence itself, not just the fields it was built from: "写进会话
+      // 记录，用户下一轮还能指回来" means the transcript can be read back, not
+      // recomputed by whoever remembers the format.
+      notice,
+    });
+  }
   // Persist ONLY this turn's new messages. `messages` starts with the whole
   // history, so pushing it wholesale duplicated the conversation every turn.
   // Find the input by reference because compression may shift indices.
