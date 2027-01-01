@@ -1080,9 +1080,15 @@ function renderSettingsModelsTab(body) {
     const headName = h("span", { class: "provider-name", text: p.name || "(未命名供应商)" });
     const nameInput = settingsInput(p.name, (v) => { p.name = v; headName.textContent = v || "(未命名供应商)"; }, { placeholder: "供应商名称，例如 deepseek" });
     const typeSel = h("select", {},
-      ...["openai", "deepseek", "anthropic"].map((t) => h("option", { value: t, text: t })),
+      ...["openai", "deepseek", "anthropic", "ollama"].map((t) => h("option", { value: t, text: t })),
     );
-    typeSel.value = ["openai", "deepseek", "anthropic"].includes(p.type) ? p.type : "openai";
+    const currentType = String(p.type || "openai");
+    if (!["openai", "deepseek", "anthropic", "ollama"].includes(currentType)) {
+      // Existing config with a type this build does not know: show it verbatim
+      // instead of silently coercing it to openai.
+      typeSel.append(h("option", { value: currentType, text: `${currentType}（当前配置）` }));
+    }
+    typeSel.value = currentType;
     typeSel.addEventListener("change", () => { p.type = typeSel.value; });
     const baseInput = settingsInput(p.baseUrl, (v) => { p.baseUrl = v; }, { placeholder: "https://api.deepseek.com" });
     const envInput = settingsInput(p.apiKeyEnv, (v) => { p.apiKeyEnv = v.trim(); }, { placeholder: "DEEPSEEK_API_KEY" });
@@ -1303,7 +1309,16 @@ async function saveSettingsModels() {
     names.add(p.name);
     if (p.apiKeyEnv && !ENV_NAME_RE.test(p.apiKeyEnv)) { toast(`「${p.name}」的密钥环境变量名不合法`); return; }
   }
-  const modelOverrides = settingsClone(draft.modelOverrides || {});
+  // Send only the fields the UI edits (provider/model); untouched temperature /
+  // maxTokens / contextWindow stay as they are in the existing config file.
+  const modelOverrides = {};
+  for (const [id, o] of Object.entries(draft.modelOverrides || {})) {
+    if (!o || typeof o !== "object") continue;
+    const provider = String(o.provider || "").trim();
+    const model = String(o.model || "").trim();
+    if (!provider || !model) continue;
+    modelOverrides[id] = { provider, model };
+  }
   st.saving = true; st.notice = null; renderSettings();
   try {
     const r = await api("/api/config", { config: { providers, modelOverrides } });

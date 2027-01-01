@@ -210,7 +210,7 @@ export async function createDesktopServer(opts = {}) {
       }
     } catch (err) {
       const msg = String(err?.message ?? err);
-      const status = /running|cancel it|already running|switching|starting|active session|cannot delete|open in another instance|still open|live owner|another workspace/i.test(msg) ? 409 : /required|empty|invalid JSON|invalid session|too large|invalid env|invalid config|invalid provider|invalid baseUrl|invalid model|invalid env var|unsupported provider/i.test(msg) ? 400 : 500;
+      const status = /running|cancel it|already running|switching|starting|being saved|being updated|active session|cannot delete|open in another instance|still open|live owner|another workspace/i.test(msg) ? 409 : /required|empty|invalid JSON|invalid session|too large|invalid env|invalid config|invalid provider|invalid baseUrl|invalid model|invalid env var|invalid modelOverrides|unsupported provider/i.test(msg) ? 400 : 500;
       return sendJson(res, status, { error: msg });
     }
   });

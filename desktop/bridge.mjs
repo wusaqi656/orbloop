@@ -1,5 +1,6 @@
 // EngineBridge: one desktop session -> one src/engine.ts JSONL child.
-// Node built-ins only. Used by desktop/server.mjs and Electron main.
+// Node built-ins (plus the package's js-yaml to read the project config file).
+// Used by desktop/server.mjs and Electron main.
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
@@ -23,7 +24,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // config_set envVars path (private-file permissions, current workspace only).
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SETTINGS_AGENTS = ["builtin:coordinator", "Worker", "Specialist"];
-const PROVIDER_TYPES = ["openai", "deepseek", "anthropic"];
+const PROVIDER_TYPES = ["openai", "deepseek", "anthropic", "ollama"];
 
 /** Validate the envVars map accepted by POST /api/config. Returns a clean copy or throws. */
 export function validateEnvVars(envVars) {
@@ -35,7 +36,7 @@ export function validateEnvVars(envVars) {
     if (typeof raw !== "string") throw new Error(`invalid env var value for ${k}: must be a string`);
     const v = raw.trim();
     if (!v) throw new Error(`invalid env var value for ${k}: empty`);
-    if (/[\r\n\0]/.test(raw)) throw new Error(`invalid env var value for ${k}: newline or control character not allowed`);
+    if (/[\x00-\x1f\x7f]/.test(raw)) throw new Error(`invalid env var value for ${k}: control character not allowed`);
     if (v.length > 4096) throw new Error(`invalid env var value for ${k}: too long`);
     out[k] = v;
   }
@@ -88,14 +89,20 @@ export function sanitizeConfigForUi(config) {
 }
 
 /**
- * Turn the renderer's settings draft into a config_set patch. Existing literal
- * keys are preserved (never echoed, never overwritten by an empty field); a
- * provider with apiKeyEnv becomes a `${ENV_VAR}` reference.
+ * Turn the renderer's settings draft into a config_set patch. `currentConfig`
+ * MUST be the workspace's raw project file (never the merged effective config):
+ * only values the user changed are sent, an empty apiKey field preserves the
+ * project file's existing literal/${VAR}, and defaults/user-level values are
+ * never copied into the workspace file.
+ * Returns `{ patch, remove }` — `remove` lists dotted paths the user cleared
+ * (deep-merge alone cannot delete keys).
  */
 export function buildSettingsConfigPatch(incoming, currentConfig) {
   if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) throw new Error("invalid config: must be an object");
   const current = currentConfig && typeof currentConfig === "object" ? currentConfig : {};
   const oldProviders = Array.isArray(current.providers) ? current.providers : [];
+  const oldOverrides = current.modelOverrides && typeof current.modelOverrides === "object" && !Array.isArray(current.modelOverrides) ? current.modelOverrides : {};
+  const remove = [];
   const rawProviders = Array.isArray(incoming.providers) ? incoming.providers : oldProviders;
   const seen = new Set();
   const providers = rawProviders.map((p, i) => {
@@ -104,16 +111,21 @@ export function buildSettingsConfigPatch(incoming, currentConfig) {
     if (!name) throw new Error(`invalid provider at index ${i}: name is required`);
     if (seen.has(name)) throw new Error(`invalid provider: duplicate name ${name}`);
     seen.add(name);
-    const type = String(p.type ?? "openai").trim();
-    if (!PROVIDER_TYPES.includes(type)) throw new Error(`unsupported provider type: ${type}`);
+    const old = oldProviders.find((x) => x && x.name === name) || {};
+    const rawType = String(p.type ?? "").trim();
+    const type = rawType || String(old.type ?? "openai").trim();
+    // Known types pass; an existing unknown type is preserved verbatim from the
+    // project file but never coerced to openai or invented for a new provider.
+    if (!PROVIDER_TYPES.includes(type) && String(old.type ?? "").trim() !== type) {
+      throw new Error(`unsupported provider type: ${type}`);
+    }
     const baseUrl = String(p.baseUrl ?? "").trim();
     if (baseUrl && !/^https?:\/\//i.test(baseUrl)) throw new Error(`invalid baseUrl for ${name}: must start with http:// or https://`);
     const envName = String(p.apiKeyEnv ?? "").trim();
     if (envName && !ENV_KEY_RE.test(envName)) throw new Error(`invalid env var name for ${name}: ${envName.slice(0, 40)}`);
-    const old = oldProviders.find((x) => x && x.name === name) || oldProviders[i] || {};
     let apiKey;
     if (envName) apiKey = "${" + envName + "}";
-    else if (old.apiKey) apiKey = String(old.apiKey); // preserve existing literal/${VAR} when left blank
+    else if (old.apiKey) apiKey = String(old.apiKey); // preserve the project file's existing value when left blank
     else apiKey = "";
     const models = Array.isArray(p.models)
       ? [...new Set(p.models.map((x) => String(x).trim()).filter(Boolean))]
@@ -123,42 +135,60 @@ export function buildSettingsConfigPatch(incoming, currentConfig) {
   if (providers.length === 0) throw new Error("invalid config: at least one provider is required");
 
   const modelOverrides = {};
-  const incomingOverrides = incoming.modelOverrides && typeof incoming.modelOverrides === "object" && !Array.isArray(incoming.modelOverrides) ? incoming.modelOverrides : {};
-  const oldOverrides = current.modelOverrides && typeof current.modelOverrides === "object" ? current.modelOverrides : {};
+  const overridesProvided = incoming.modelOverrides !== undefined && incoming.modelOverrides !== null;
+  if (overridesProvided && (typeof incoming.modelOverrides !== "object" || Array.isArray(incoming.modelOverrides))) {
+    throw new Error("invalid modelOverrides: must be an object");
+  }
+  const incomingOverrides = overridesProvided ? incoming.modelOverrides : {};
   for (const id of SETTINGS_AGENTS) {
     const o = incomingOverrides[id];
-    if (!o || typeof o !== "object") continue;
+    if (!o || typeof o !== "object") {
+      // Missing id = the UI's "— 默认 —" choice. Delete the project override.
+      if (Object.prototype.hasOwnProperty.call(oldOverrides, id)) remove.push(`modelOverrides.${id}`);
+      continue;
+    }
     const provider = String(o.provider ?? "").trim();
     const model = String(o.model ?? "").trim();
     if (!provider || !model) continue;
     if (!providers.some((p) => p.name === provider)) throw new Error(`invalid model override for ${id}: unknown provider ${provider}`);
-    const base = oldOverrides[id] && typeof oldOverrides[id] === "object" ? oldOverrides[id] : {};
-    const next = { ...base, provider, model };
-    if (Number.isFinite(Number(o.temperature))) next.temperature = Math.max(0, Math.min(2, Number(o.temperature)));
-    if (Number.isFinite(Number(o.maxTokens))) next.maxTokens = Math.max(1, Math.min(2_000_000, Math.round(Number(o.maxTokens))));
+    const oldO = oldOverrides[id] && typeof oldOverrides[id] === "object" ? oldOverrides[id] : {};
+    const next = { provider, model };
+    // Only send temperature/maxTokens when explicitly changed vs the project file.
+    if (Object.prototype.hasOwnProperty.call(o, "temperature") && Number.isFinite(Number(o.temperature))) {
+      const v = Math.max(0, Math.min(2, Number(o.temperature)));
+      if (Number(oldO.temperature) !== v) next.temperature = v;
+    }
+    if (Object.prototype.hasOwnProperty.call(o, "maxTokens") && Number.isFinite(Number(o.maxTokens))) {
+      const v = Math.max(1, Math.min(2_000_000, Math.round(Number(o.maxTokens))));
+      if (Number(oldO.maxTokens) !== v) next.maxTokens = v;
+    }
     modelOverrides[id] = next;
   }
-  // keep existing overrides for agents not sent by the UI (e.g. custom agent ids)
-  for (const [id, o] of Object.entries(oldOverrides)) {
-    if (!(id in modelOverrides) && !SETTINGS_AGENTS.includes(id)) modelOverrides[id] = o;
-  }
+  // Custom agent overrides (and untouched fields) stay in the file via deep-merge.
 
-  const currentModel = current.model && typeof current.model === "object" ? current.model : {};
-  const model = { ...currentModel };
-  const coord = modelOverrides["builtin:coordinator"];
+  const currentModel = current.model && typeof current.model === "object" && !Array.isArray(current.model) ? current.model : {};
+  const model = {};
+  // With no modelOverrides in the request, the project's existing coordinator override (if any) still decides the model.
+  const oldCoord = oldOverrides["builtin:coordinator"] && typeof oldOverrides["builtin:coordinator"] === "object" ? oldOverrides["builtin:coordinator"] : null;
+  const coord = overridesProvided ? modelOverrides["builtin:coordinator"] : (oldCoord && oldCoord.provider && oldCoord.model ? oldCoord : undefined);
+  let apiKeyEnv = "";
   if (coord) {
     model.provider = coord.provider;
     model.model = coord.model;
     const cp = providers.find((p) => p.name === coord.provider);
     const m = cp && /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(String(cp.apiKey || ""));
-    if (m) model.apiKeyEnv = m[1];
+    if (m) apiKeyEnv = m[1];
   } else if (providers[0]) {
     model.provider = providers[0].name;
-    if (!model.model || !providers[0].models.includes(model.model)) model.model = providers[0].models[0] || model.model || "";
+    const oldModelName = typeof currentModel.model === "string" ? currentModel.model : "";
+    model.model = oldModelName && providers[0].models.includes(oldModelName) ? oldModelName : (providers[0].models[0] || oldModelName || "");
     const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(String(providers[0].apiKey || ""));
-    if (m) model.apiKeyEnv = m[1];
+    if (m) apiKeyEnv = m[1];
   }
-  return { providers, modelOverrides, model };
+  if (apiKeyEnv) model.apiKeyEnv = apiKeyEnv;
+  else if (Object.prototype.hasOwnProperty.call(currentModel, "apiKeyEnv")) remove.push("model.apiKeyEnv");
+
+  return { patch: { providers, modelOverrides, model }, remove };
 }
 
 /**
@@ -234,6 +264,7 @@ export class EngineBridge extends EventEmitter {
     this.sessionId = null;
     this.busy = false;
     this.switching = false;
+    this._mutationKind = null;
     this.queryId = null;
     this.pendingPermissions = new Map();
     this.pendingAsks = new Map();
@@ -254,6 +285,21 @@ export class EngineBridge extends EventEmitter {
       pendingAsks: [...this.pendingAsks.values()],
       engineAlive: !!this.child,
     };
+  }
+
+  /**
+   * One mutex (`switching`) covers every restart-capable mutation: workspace
+   * switch, settings save and permission reset/revoke. While it is held, every
+   * entry point that would send/restart the engine rejects instead of being
+   * killed mid-way. The message names what is actually in progress.
+   */
+  _mutationMessage(suffix = "") {
+    const base = this._mutationKind === "settings"
+      ? "Settings are being saved"
+      : this._mutationKind === "permissions"
+        ? "Permissions are being updated"
+        : "Workspace switching is in progress";
+    return suffix ? `${base}; ${suffix}` : `${base}.`;
   }
 
   send(cmd) {
@@ -417,7 +463,7 @@ export class EngineBridge extends EventEmitter {
   }
 
   async switchSession(id) {
-    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.switching) throw new Error(this._mutationMessage());
     if (this.busy) throw new Error("A query is running. Cancel it before switching sessions.");
     const sid = String(id ?? "").trim();
     if (!sid) throw new Error("session id is required");
@@ -434,7 +480,7 @@ export class EngineBridge extends EventEmitter {
   }
 
   async newSession() {
-    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.switching) throw new Error(this._mutationMessage());
     if (this.busy) throw new Error("A query is running. Cancel it before starting a new session.");
     return this.start({ sessionId: null });
   }
@@ -453,7 +499,7 @@ export class EngineBridge extends EventEmitter {
    * killed, so a rejected pick costs nothing.
    */
   async switchWorkspace(dir) {
-    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.switching) throw new Error(this._mutationMessage());
     if (this.busy) throw new Error("A query is running. Cancel it before switching workspaces.");
     const next = resolveEngineWorkspace(dir);
     const previous = this.workspace;
@@ -464,6 +510,7 @@ export class EngineBridge extends EventEmitter {
     // the other session mutators reject while `switching` is true, so a prompt
     // is never silently accepted and then killed by stop().
     this.switching = true;
+    this._mutationKind = "workspace";
     try {
       if (this.child) {
         const checkId = randomUUID();
@@ -491,13 +538,14 @@ export class EngineBridge extends EventEmitter {
       return this.snapshot();
     } finally {
       this.switching = false;
+      this._mutationKind = null;
     }
   }
 
   async query(text, id = randomUUID()) {
     const t = String(text ?? "").trim();
     if (!t) throw new Error("message is empty");
-    if (this.switching) throw new Error("Workspace switching is in progress; the message was not sent. Retry after the switch.");
+    if (this.switching) throw new Error(this._mutationMessage("the message was not sent. Retry after it finishes."));
     if (this.busy) throw new Error("A query is already running");
     this.busy = true;
     this.queryId = id;
@@ -551,7 +599,7 @@ export class EngineBridge extends EventEmitter {
   }
 
   async forkSession() {
-    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.switching) throw new Error(this._mutationMessage());
     const ev = await this.request({ cmd: "session_fork" }, (e) => e.type === "session_forked", { timeoutMs: 30_000 });
     if (ev?.ok && ev.newSessionId) await this.refreshSessions().catch(() => {});
     return ev;
@@ -561,7 +609,7 @@ export class EngineBridge extends EventEmitter {
     const sid = String(id ?? "").trim();
     if (!sid) throw new Error("session id is required");
     if (!isValidSessionId(sid)) throw new Error("invalid session id");
-    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.switching) throw new Error(this._mutationMessage());
     if (sid === this.sessionId) throw new Error("cannot delete the active session; switch or start a new session first");
     if (this.busy) throw new Error("A query is running. Cancel it before deleting sessions.");
     // Engine's own guard only protects the child that receives the command. A
@@ -611,6 +659,24 @@ export class EngineBridge extends EventEmitter {
     return ev.config;
   }
 
+  /**
+   * The workspace's own raw .orbloop/config.yaml (no defaults/user/env overlay).
+   * Patch rebuilding uses this — never the effective config — so defaults and
+   * user-level values (including a user-level literal API key) are never copied
+   * into the project file. Invalid YAML fails the save instead of being replaced.
+   */
+  async readProjectConfigFile() {
+    const file = join(this.workspace, ".orbloop", "config.yaml");
+    if (!existsSync(file)) return {};
+    try {
+      const yaml = await import("js-yaml");
+      const parsed = yaml.load(readFileSync(file, "utf-8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (err) {
+      throw new Error(`invalid config: could not read .orbloop/config.yaml: ${err?.message ?? err}`);
+    }
+  }
+
   async configSet(cmd) {
     const from = this.events.length;
     this.send({ cmd: "config_set", ...cmd });
@@ -625,46 +691,71 @@ export class EngineBridge extends EventEmitter {
   /**
    * Save settings (providers/model + optional API key env vars) and restart the
    * engine with `continue <id>` so the same session/history is kept.
-   * The .env write goes through the engine's config_set envVars path (workspace
-   * only, private-file permissions); new values are also pinned in this.env so
-   * they win over any inherited launcher environment variable on restart.
+   * The whole save holds the shared mutation lock (`switching`), so a query or
+   * another mutation cannot slip in between reading the file and restarting the
+   * engine and then be killed by stop(). The .env write goes through the
+   * engine's config_set envVars path (workspace only, private-file permissions);
+   * an envVars-only save sends no `config`, so config.yaml is not rewritten at
+   * all. New values are also pinned in this.env so they win over any inherited
+   * launcher environment variable on restart.
    */
   async applySettings({ config, envVars } = {}) {
-    if (this.switching) throw new Error("Workspace switching is in progress.");
+    if (this.switching) throw new Error(this._mutationMessage());
     if (this.busy) throw new Error("A query is running. Cancel it before changing settings.");
     const cleanEnv = validateEnvVars(envVars);
-    const current = await this.configGet();
-    const patch = config && typeof config === "object" ? buildSettingsConfigPatch(config, current) : {};
-    if (!patch || Object.keys(patch).length === 0) {
-      if (!cleanEnv) throw new Error("invalid config: nothing to save");
-    }
+    const wantsConfig = config !== undefined && config !== null;
+    if (!wantsConfig && !cleanEnv) throw new Error("invalid config: nothing to save");
+    this.switching = true;
+    this._mutationKind = "settings";
     const previousEnv = {};
-    if (cleanEnv) {
-      for (const k of Object.keys(cleanEnv)) previousEnv[k] = Object.prototype.hasOwnProperty.call(this.env, k) ? this.env[k] : undefined;
-      Object.assign(this.env, cleanEnv);
-    }
-    let saved;
+    let envApplied = false;
     try {
-      saved = await this.configSet({ config: patch, ...(cleanEnv ? { envVars: cleanEnv } : {}) });
-    } catch (err) {
-      // Roll back the in-memory env override if the engine rejected the write.
-      if (cleanEnv) {
-        for (const k of Object.keys(cleanEnv)) {
-          if (previousEnv[k] === undefined) delete this.env[k];
-          else this.env[k] = previousEnv[k];
+      let patch = null;
+      let remove = [];
+      if (wantsConfig) {
+        const current = await this.readProjectConfigFile();
+        const built = buildSettingsConfigPatch(config, current);
+        patch = built.patch;
+        remove = built.remove || [];
+        if (Object.keys(patch).length === 0 && remove.length === 0 && !cleanEnv) {
+          throw new Error("invalid config: nothing to save");
         }
       }
-      throw err;
+      if (cleanEnv) {
+        for (const k of Object.keys(cleanEnv)) previousEnv[k] = Object.prototype.hasOwnProperty.call(this.env, k) ? this.env[k] : undefined;
+        Object.assign(this.env, cleanEnv);
+        envApplied = true;
+      }
+      let saved;
+      try {
+        const cmd = {};
+        if (wantsConfig) cmd.config = patch;
+        if (remove.length) cmd.remove = remove;
+        if (cleanEnv) cmd.envVars = cleanEnv;
+        saved = await this.configSet(cmd);
+      } catch (err) {
+        // Roll back the in-memory env override if the engine rejected the write.
+        if (envApplied) {
+          for (const k of Object.keys(previousEnv)) {
+            if (previousEnv[k] === undefined) delete this.env[k];
+            else this.env[k] = previousEnv[k];
+          }
+        }
+        throw err;
+      }
+      const sid = this.sessionId;
+      let snapshot;
+      try {
+        snapshot = await this.start({ sessionId: sid || null });
+      } catch (err) {
+        // The config was written; report the restart failure instead of hiding it.
+        throw new Error(`设置已写入，但重启引擎失败：${err?.message ?? err}`);
+      }
+      this.status = this.status || null;
+      return { snapshot, config: saved };
+    } finally {
+      this.switching = false;
+      this._mutationKind = null;
     }
-    const sid = this.sessionId;
-    let snapshot;
-    try {
-      snapshot = await this.start({ sessionId: sid || null });
-    } catch (err) {
-      // The config was written; report the restart failure instead of hiding it.
-      throw new Error(`设置已写入，但重启引擎失败：${err?.message ?? err}`);
-    }
-    this.status = this.status || null;
-    return { snapshot, config: saved };
   }
 }
