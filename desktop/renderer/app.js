@@ -38,6 +38,8 @@ const state = {
     open: false, loading: false, saving: false, tab: "models",
     data: null, draft: null, error: "", notice: null,
     keyEnv: "", keyValue: "", keyConfirm: null,
+    permDraft: "ask", permConfirm: null, permTimer: null,
+    tokens: [], tokensLoading: false, tokensError: "", revokingId: "",
   },
 };
 
@@ -911,6 +913,14 @@ function handleEngineEvent(ev) {
       toast(ev.message || "notify");
       notifyHidden("OrbLoop", ev.message || "通知");
       break;
+    case "permission-reset":
+      if (ev.ok) {
+        toast("引擎已重启，授权撤销已生效");
+        if (state.settings.open && state.settings.tab === "auth") void loadPermissionTokens();
+      } else {
+        toast(`授权撤销后的引擎重启失败：${ev.error || "未知错误"}`);
+      }
+      break;
     default:
       break;
   }
@@ -1010,22 +1020,31 @@ function settingsClone(o) { try { return JSON.parse(JSON.stringify(o || {})); } 
 
 function renderSettings() {
   const root = $("settings-root");
+  clearInterval(state.settings.permTimer);
+  state.settings.permTimer = null;
   root.replaceChildren();
   const st = state.settings;
   if (!st.open) return;
   const paths = (st.data && st.data.paths) || {};
+  const switchTab = (tab) => {
+    st.tab = tab; st.notice = null; st.keyConfirm = null; st.permConfirm = null;
+    renderSettings();
+    if (tab === "auth") void loadPermissionTokens();
+  };
   const dialog = h("div", { class: "settings-modal", role: "dialog", "aria-modal": "true", "aria-label": "设置" });
   const head = h("div", { class: "settings-head" },
     h("div", { class: "settings-head-row" },
       h("div", {},
         h("div", { class: "settings-title", text: "设置" }),
-        h("div", { class: "settings-sub", text: `模型与供应商 · API Key · 仅当前工作区${paths.workspace ? "：" + paths.workspace : ""}` }),
+        h("div", { class: "settings-sub", text: `模型与供应商 · API Key · 权限 · 授权 · 仅当前工作区${paths.workspace ? "：" + paths.workspace : ""}` }),
       ),
       h("button", { class: "settings-close", text: "关闭（Esc）", onclick: closeSettings }),
     ),
     h("div", { class: "settings-tabs" },
-      h("button", { class: `settings-tab${st.tab === "models" ? " active" : ""}`, text: "模型与供应商", onclick: () => { st.tab = "models"; st.notice = null; st.keyConfirm = null; renderSettings(); } }),
-      h("button", { class: `settings-tab${st.tab === "key" ? " active" : ""}`, text: "API Key", onclick: () => { st.tab = "key"; st.notice = null; st.keyConfirm = null; renderSettings(); } }),
+      h("button", { class: `settings-tab${st.tab === "models" ? " active" : ""}`, text: "模型与供应商", onclick: () => switchTab("models") }),
+      h("button", { class: `settings-tab${st.tab === "key" ? " active" : ""}`, text: "API Key", onclick: () => switchTab("key") }),
+      h("button", { class: `settings-tab${st.tab === "permissions" ? " active" : ""}`, text: "权限", onclick: () => switchTab("permissions") }),
+      h("button", { class: `settings-tab${st.tab === "auth" ? " active" : ""}`, text: "本会话授权", onclick: () => switchTab("auth") }),
     ),
   );
   dialog.append(head);
@@ -1038,12 +1057,23 @@ function renderSettings() {
     body.append(h("div", { class: "settings-actions" }, h("button", { class: "ghost", text: "重试", onclick: () => openSettings() })));
   } else if (st.tab === "key") {
     renderSettingsKeyTab(body);
+  } else if (st.tab === "permissions") {
+    renderSettingsPermissionsTab(body);
+  } else if (st.tab === "auth") {
+    renderSettingsAuthTab(body);
   } else {
     renderSettingsModelsTab(body);
   }
   dialog.append(body);
   const mask = h("div", { class: "modal-mask settings-mask", onclick: (e) => { if (e.target === mask) closeSettings(); } }, dialog);
   root.append(mask);
+  if (st.tab === "auth") startPermissionCountdownTick();
+  // Default action on the bypass confirmation is Cancel: focus it (also works
+  // for keyboard users; Esc cancels the confirmation, not the whole modal).
+  if (st.permConfirm && st.permConfirm.mode === "bypass") {
+    const cancelBtn = root.querySelector(".bypass-confirm button");
+    if (cancelBtn) cancelBtn.focus();
+  }
 }
 
 function settingsInput(value, onInput, opts = {}) {
@@ -1271,6 +1301,228 @@ function renderSettingsKeyTab(body) {
   body.append(formSection);
 }
 
+const PERMISSION_MODE_OPTIONS = [
+  { id: "ask", title: "ask（默认，最安全）", desc: "每次危险工具（bash、写文件、curl 等）都先弹窗询问；后台/无交互运行时默认拒绝。" },
+  { id: "accept-edits", title: "accept-edits", desc: "自动允许工作区内的文件编辑（write / edit / mkdir）；bash、联网、容器等其它工具仍需确认。" },
+  { id: "bypass", title: "bypass（高风险）", desc: "自动放行所有权限询问；系统路径写入保护、危险命令分类等硬性保护仍在，但不是沙箱，等于把本机交给模型。" },
+];
+
+function fmtCountdown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  if (total <= 0) return "已过期";
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) return `${hrs} 小时 ${mins} 分 ${secs} 秒`;
+  if (mins > 0) return `${mins} 分 ${secs} 秒`;
+  return `${secs} 秒`;
+}
+
+function renderSettingsPermissionsTab(body) {
+  const st = state.settings;
+  const data = st.data || {};
+  const cfg = data.config || {};
+  const paths = data.paths || {};
+  const current = ["ask", "accept-edits", "bypass"].includes(state.status?.permissionMode)
+    ? state.status.permissionMode
+    : (["ask", "accept-edits", "bypass"].includes(cfg.permissionMode) ? cfg.permissionMode : "ask");
+  if (!["ask", "accept-edits", "bypass"].includes(st.permDraft)) st.permDraft = current;
+
+  body.append(h("div", { class: "settings-section" },
+    h("div", { class: "settings-section-title", text: "当前生效模式" }),
+    h("div", { class: "settings-note" },
+      h("div", { text: `当前：${current}` }),
+      h("div", { class: "settings-hint", text: "保存会写入当前工作区的 .orbloop/config.yaml（permissions.defaultMode），并重启引擎（保留当前会话）。不写用户级 ~/.orbloop。" }),
+      data.permissionEnvOverride
+        ? h("div", { class: "settings-notice bad", text: "检测到外部环境变量 ORBLOOP_PERMISSION_MODE：保存后会以你选择的模式覆盖它（仅本次桌面会话及其重启）。" })
+        : null,
+    ),
+  ));
+
+  const options = h("div", { class: "perm-options" });
+  for (const opt of PERMISSION_MODE_OPTIONS) {
+    const radio = h("input", { type: "radio", name: "perm-mode", value: opt.id });
+    radio.checked = st.permDraft === opt.id;
+    radio.addEventListener("change", () => {
+      if (!radio.checked) return;
+      st.permDraft = opt.id;
+      st.permConfirm = null;
+      st.notice = null;
+      renderSettings();
+    });
+    options.append(h("label", { class: `perm-option${st.permDraft === opt.id ? " active" : ""}${opt.id === "bypass" ? " danger" : ""}` },
+      radio,
+      h("div", { class: "perm-option-body" },
+        h("div", { class: "perm-option-title" }, h("span", { text: opt.title }), opt.id === current ? h("span", { class: "key-badge ok", text: "当前生效" }) : null),
+        h("div", { class: "settings-hint", text: opt.desc }),
+      ),
+    ));
+  }
+  body.append(h("div", { class: "settings-section" },
+    h("div", { class: "settings-section-title", text: "权限模式" }),
+    options,
+    h("div", { class: "settings-actions" },
+      h("button", { class: "primary", text: st.saving ? "保存并重启引擎中…" : "保存权限模式（重启引擎，保留当前会话）", disabled: st.saving, onclick: askSavePermissionMode }),
+      h("span", { class: "spacer" }),
+      h("span", { class: "settings-hint", text: paths.configPath ? `写入：${paths.configPath}` : "" }),
+    ),
+  ));
+
+  if (st.permConfirm && st.permConfirm.mode === "bypass") {
+    const cancelBtn = h("button", { class: "primary", text: "取消（默认）", disabled: st.saving, onclick: () => { st.permConfirm = null; renderSettings(); } });
+    const okBtn = h("button", { class: "danger-ghost", text: st.saving ? "保存中…" : "确认启用 bypass", disabled: st.saving, onclick: savePermissionMode });
+    body.append(h("div", { class: "settings-section bypass-confirm" },
+      h("div", { class: "settings-notice bad", text: "⚠ 确认启用 bypass？bypass 会自动放行所有危险工具询问（包括 bash 等），等于把本机交给模型；系统路径保护等硬性保护仍在，但不是沙箱。" }),
+      h("div", { class: "settings-actions" }, cancelBtn, okBtn),
+    ));
+  }
+}
+
+function askSavePermissionMode() {
+  const st = state.settings;
+  if (st.saving) return;
+  if (!["ask", "accept-edits", "bypass"].includes(st.permDraft)) { toast("权限模式不合法"); return; }
+  if (st.permDraft === "bypass") {
+    st.permConfirm = { mode: "bypass" };
+    st.notice = null;
+    renderSettings();
+    return;
+  }
+  void savePermissionMode();
+}
+
+async function savePermissionMode() {
+  const st = state.settings;
+  if (st.saving) return;
+  const mode = st.permDraft;
+  if (!["ask", "accept-edits", "bypass"].includes(mode)) { toast("权限模式不合法"); return; }
+  if (mode === "bypass" && (!st.permConfirm || st.permConfirm.mode !== "bypass")) return;
+  st.saving = true; st.notice = null; st.permConfirm = null;
+  renderSettings();
+  try {
+    const r = await api("/api/permission-mode", { mode });
+    st.data = {
+      ...(st.data || {}),
+      config: r.config, keyStatus: r.keyStatus, paths: r.paths,
+      permissionEnvOverride: r.permissionEnvOverride != null ? !!r.permissionEnvOverride : !!r.envOverride,
+    };
+    st.draft = settingsClone(r.config);
+    st.permDraft = r.mode;
+    if (r.snapshot) applySnapshot(r.snapshot, { replaceChat: true });
+    clearBanner();
+    st.notice = {
+      kind: "ok",
+      text: `权限模式已切换为 ${r.mode} 并重启引擎（当前会话已保留）。${r.envOverride ? "\n检测到外部环境变量 ORBLOOP_PERMISSION_MODE：本次桌面会话已覆盖为所选模式。" : ""}`,
+    };
+  } catch (e) {
+    st.notice = { kind: "bad", text: `保存权限模式失败：${e.message}` };
+  }
+  st.saving = false;
+  renderSettings();
+}
+
+function permissionScopeLabel(scope) {
+  if (scope === "one-shot") return "一次性";
+  if (scope === "session") return "本会话";
+  if (scope === "persistent") return "持久";
+  return String(scope || "未知");
+}
+
+function renderSettingsAuthTab(body) {
+  const st = state.settings;
+  body.append(h("div", { class: "settings-section" },
+    h("div", { class: "settings-section-title" },
+      h("span", { text: "本会话授权" }),
+      h("span", { class: "spacer" }),
+      h("button", { class: "ghost mini", text: st.tokensLoading ? "刷新中…" : "刷新", disabled: st.tokensLoading || !!st.revokingId, onclick: () => loadPermissionTokens() }),
+    ),
+    h("div", { class: "settings-hint", text: "列出引擎当前活跃的授权（一次性 / 本会话 / 其它所有工具）。撤销后对应工具下一次调用会重新询问；不显示签名或原始 token。" }),
+  ));
+  if (st.tokensError) body.append(h("div", { class: "settings-notice bad", text: st.tokensError }));
+  if (st.tokensLoading && !st.tokens.length) {
+    body.append(h("div", { class: "settings-note", text: "正在读取授权列表…" }));
+    return;
+  }
+  if (!st.tokens.length) {
+    body.append(h("div", { class: "settings-note", text: "本会话暂无授权" }));
+    return;
+  }
+  const list = h("div", { class: "settings-section perm-list" });
+  const sorted = [...st.tokens].sort((a, b) => (b.issuedAt || 0) - (a.issuedAt || 0));
+  for (const tok of sorted) {
+    const exp = Number(tok.expiresAt) || 0;
+    const expired = exp <= Date.now();
+    const revoking = st.revokingId === tok.tokenId;
+    list.append(h("div", { class: "perm-row" },
+      h("div", { class: "perm-main" },
+        h("div", { class: "perm-tool" },
+          h("span", { class: "perm-tool-name", text: tok.tool || "(未知工具)" }),
+          h("span", { class: "key-badge", text: permissionScopeLabel(tok.scope) }),
+        ),
+        h("div", { class: "settings-hint", text: tok.reason || "(无说明)" }),
+        h("div", { class: "perm-meta" },
+          h("span", { text: `签发：${fmtTime(new Date(tok.issuedAt || 0).toISOString())}` }),
+          h("span", { text: " · 剩余：" }),
+          h("span", { class: "perm-remaining", "data-expires": String(exp), text: fmtCountdown(exp - Date.now()) }),
+        ),
+      ),
+      h("button", {
+        class: "danger-ghost", text: revoking ? "撤销中…" : "撤销",
+        disabled: !!st.revokingId || expired,
+        title: expired ? "已过期" : "撤销此授权；后续同工具调用会重新询问",
+        onclick: () => revokePermissionToken(tok),
+      }),
+    ));
+  }
+  body.append(list);
+}
+
+function startPermissionCountdownTick() {
+  const root = $("settings-root");
+  const update = () => {
+    for (const el of root.querySelectorAll("[data-expires]")) {
+      const exp = Number(el.getAttribute("data-expires")) || 0;
+      el.textContent = fmtCountdown(exp - Date.now());
+    }
+  };
+  update();
+  state.settings.permTimer = setInterval(update, 500);
+}
+
+async function loadPermissionTokens() {
+  const st = state.settings;
+  if (st.tokensLoading) return;
+  st.tokensLoading = true; st.tokensError = "";
+  if (st.open && st.tab === "auth") renderSettings();
+  try {
+    const r = await api("/api/permissions");
+    st.tokens = Array.isArray(r.tokens) ? r.tokens : [];
+  } catch (e) {
+    st.tokensError = `读取本会话授权失败：${e.message}`;
+  }
+  st.tokensLoading = false;
+  if (st.open && st.tab === "auth") renderSettings();
+}
+
+async function revokePermissionToken(tok) {
+  const st = state.settings;
+  if (st.revokingId) return;
+  st.revokingId = tok.tokenId; st.notice = null;
+  renderSettings();
+  try {
+    const r = await api("/api/permissions/revoke", { id: tok.tokenId });
+    if (Array.isArray(r.tokens)) st.tokens = r.tokens;
+    if (r.snapshot) applySnapshot(r.snapshot, { replaceChat: true });
+    st.notice = r.restartDeferred
+      ? { kind: "ok", text: `已撤销 ${tok.tool || "授权"}；当前任务仍在运行，任务结束后会自动重启引擎，使撤销完全生效。` }
+      : { kind: "ok", text: `已撤销 ${tok.tool || "授权"}，引擎已重启；该工具下次调用会重新询问。` };
+  } catch (e) {
+    st.notice = { kind: "bad", text: `撤销授权失败：${e.message}` };
+  }
+  st.revokingId = "";
+  renderSettings();
+}
+
 function askConfirmKey() {
   const st = state.settings;
   const key = String(st.keyValue || "").trim();
@@ -1285,7 +1537,10 @@ function askConfirmKey() {
 
 function applySettingsResponse(r) {
   const st = state.settings;
-  st.data = { config: r.config, keyStatus: r.keyStatus, paths: r.paths };
+  st.data = {
+    config: r.config, keyStatus: r.keyStatus, paths: r.paths,
+    permissionEnvOverride: r.permissionEnvOverride != null ? !!r.permissionEnvOverride : !!(st.data && st.data.permissionEnvOverride),
+  };
   st.draft = settingsClone(r.config);
   if (r.snapshot) applySnapshot(r.snapshot, { replaceChat: true });
   clearBanner();
@@ -1354,7 +1609,9 @@ async function confirmSaveKey() {
 
 async function openSettings() {
   const st = state.settings;
+  clearInterval(st.permTimer); st.permTimer = null;
   st.open = true; st.loading = true; st.error = ""; st.notice = null; st.keyConfirm = null; st.keyValue = "";
+  st.permConfirm = null; st.tokens = []; st.tokensError = ""; st.revokingId = "";
   renderSettings();
   try {
     const r = await api("/api/config");
@@ -1362,15 +1619,20 @@ async function openSettings() {
     st.draft = settingsClone(r.config);
     const first = (st.draft.providers || []).find((p) => p.apiKeyEnv);
     st.keyEnv = first ? first.apiKeyEnv : "";
+    const cur = state.status?.permissionMode || (r.config && r.config.permissionMode) || "ask";
+    st.permDraft = ["ask", "accept-edits", "bypass"].includes(cur) ? cur : "ask";
   } catch (e) {
     st.error = `读取设置失败：${e.message}`;
   }
   st.loading = false;
   renderSettings();
+  if (st.open && st.tab === "auth") void loadPermissionTokens();
 }
 
 function closeSettings() {
   if (state.settings.saving) { toast("正在保存，请稍候…"); return; }
+  clearInterval(state.settings.permTimer);
+  state.settings.permTimer = null;
   state.settings.open = false;
   renderSettings();
 }
@@ -1460,6 +1722,8 @@ async function boot() {
     }
     if (state.settings.open) {
       e.preventDefault();
+      if (state.settings.permConfirm) { state.settings.permConfirm = null; renderSettings(); return; }
+      if (state.settings.keyConfirm) { state.settings.keyConfirm = null; renderSettings(); return; }
       closeSettings();
     }
   });

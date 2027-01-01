@@ -25,6 +25,31 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SETTINGS_AGENTS = ["builtin:coordinator", "Worker", "Specialist"];
 const PROVIDER_TYPES = ["openai", "deepseek", "anthropic", "ollama"];
+export const PERMISSION_MODES = ["ask", "accept-edits", "bypass"];
+
+/**
+ * Renderer-safe view of a permissions_list response: only the fields the UI
+ * needs. `signature` (the HMAC on the JIT token) and any unknown provenance
+ * fields never leave the main process.
+ */
+export function sanitizePermissionTokens(tokens) {
+  const out = [];
+  for (const t of Array.isArray(tokens) ? tokens : []) {
+    if (!t || typeof t !== "object") continue;
+    const tokenId = String(t.tokenId ?? "").trim();
+    if (!tokenId) continue;
+    out.push({
+      tokenId,
+      tool: String(t.tool ?? ""),
+      agentId: String(t.agentId ?? ""),
+      scope: String(t.scope ?? ""),
+      reason: String(t.reason ?? ""),
+      issuedAt: Number.isFinite(Number(t.issuedAt)) ? Number(t.issuedAt) : 0,
+      expiresAt: Number.isFinite(Number(t.expiresAt)) ? Number(t.expiresAt) : 0,
+    });
+  }
+  return out;
+}
 
 /** Validate the envVars map accepted by POST /api/config. Returns a clean copy or throws. */
 export function validateEnvVars(envVars) {
@@ -85,7 +110,9 @@ export function sanitizeConfigForUi(config) {
       };
     }
   }
-  return { providers, model, modelOverrides };
+  const modeRaw = String(c.permissions && typeof c.permissions === "object" ? c.permissions.defaultMode ?? "" : "").trim();
+  const permissionMode = PERMISSION_MODES.includes(modeRaw) ? modeRaw : "ask";
+  return { providers, model, modelOverrides, permissionMode };
 }
 
 /**
@@ -255,6 +282,11 @@ export class EngineBridge extends EventEmitter {
     // Validated up front so a bad `--workspace` fails at startup, not silently.
     this.workspace = resolveEngineWorkspace(opts.workspace ?? process.env.ORBLOOP_DESKTOP_WORKSPACE ?? process.cwd());
     this.env = opts.env ?? {};
+    // Whether the launcher environment already pinned the permission mode
+    // (loader.ts lets ORBLOOP_PERMISSION_MODE win over config); surfaced to the
+    // settings UI so it can say the chosen mode overrides it for this session.
+    this.permissionEnvOverride = !!(this.env.ORBLOOP_PERMISSION_MODE || process.env.ORBLOOP_PERMISSION_MODE);
+    this._permissionResetPending = false;
     this.child = null;
     this.events = [];
     this.history = [];
@@ -362,6 +394,39 @@ export class EngineBridge extends EventEmitter {
       this.queryId = null;
     }
     this.emit("event", ev);
+    // A revoke that arrived while a query was running is completed by
+    // restarting once the engine is idle (clears its in-memory grant cache).
+    if (!this.busy && this._permissionResetPending) this._maybeResetPermissions();
+  }
+
+  /**
+   * Restart the engine after a busy-time permission revoke so the engine's
+   * in-memory permission cache is dropped too (the revoked token itself is
+   * already removed from the persistent JIT store). Resumes the same session.
+   */
+  _maybeResetPermissions() {
+    if (!this._permissionResetPending || this.switching || this.busy || !this.child) return;
+    this._permissionResetPending = false;
+    this.switching = true;
+    this._mutationKind = "permissions";
+    const sid = this.sessionId || null;
+    Promise.resolve()
+      .then(() => this.start({ sessionId: sid }))
+      .then((snapshot) => {
+        this.switching = false;
+        this._mutationKind = null;
+        if (this.status) this.emit("event", this.status);
+        this.emit("permission-reset", { ok: true, snapshot });
+        this.emit("event", { type: "permission-reset", ok: true });
+      })
+      .catch((err) => {
+        this.switching = false;
+        this._mutationKind = null;
+        this._permissionResetPending = true;
+        const error = String(err?.message ?? err);
+        this.emit("permission-reset", { ok: false, error });
+        this.emit("event", { type: "permission-reset", ok: false, error });
+      });
   }
 
   _spawn(args, pinnedSessionId = null) {
@@ -753,6 +818,99 @@ export class EngineBridge extends EventEmitter {
       }
       this.status = this.status || null;
       return { snapshot, config: saved };
+    } finally {
+      this.switching = false;
+      this._mutationKind = null;
+    }
+  }
+
+  // ---- settings: permission mode + session authorizations --------------------
+
+  /**
+   * Switch the permission mode (ask / accept-edits / bypass). Writes
+   * `permissions.defaultMode` to the current workspace's config.yaml through
+   * config_set and pins ORBLOOP_PERMISSION_MODE in the child env (the loader
+   * lets that env var win over config, so an inherited value must be
+   * overridden for the chosen mode to take effect), then restarts the engine
+   * with `continue <id>` to keep the current session/history.
+   */
+  async setPermissionMode(mode) {
+    if (this.switching) throw new Error(this._mutationMessage());
+    if (this.busy) throw new Error("A query is running. Cancel it before changing settings.");
+    const m = String(mode ?? "").trim();
+    if (!PERMISSION_MODES.includes(m)) throw new Error(`invalid permission mode: ${String(m).slice(0, 40)}`);
+    this.switching = true;
+    this._mutationKind = "permissions";
+    const hadOwn = Object.prototype.hasOwnProperty.call(this.env, "ORBLOOP_PERMISSION_MODE");
+    const previousEnv = this.env.ORBLOOP_PERMISSION_MODE;
+    this.env.ORBLOOP_PERMISSION_MODE = m;
+    try {
+      let saved;
+      try {
+        saved = await this.configSet({ config: { permissions: { defaultMode: m } } });
+      } catch (err) {
+        if (hadOwn) this.env.ORBLOOP_PERMISSION_MODE = previousEnv;
+        else delete this.env.ORBLOOP_PERMISSION_MODE;
+        throw err;
+      }
+      const sid = this.sessionId;
+      let snapshot;
+      try {
+        snapshot = await this.start({ sessionId: sid || null });
+      } catch (err) {
+        throw new Error(`权限模式已写入，但重启引擎失败：${err?.message ?? err}`);
+      }
+      // Re-read from the restarted child: the saved config from before the
+      // restart still reflects the old child env's override, if any.
+      const fresh = await this.configGet().catch(() => saved);
+      return { snapshot, config: fresh, mode: m, envOverride: this.permissionEnvOverride };
+    } finally {
+      this.switching = false;
+      this._mutationKind = null;
+    }
+  }
+
+  /** Active JIT grants for this engine, with signatures/unknown fields stripped. */
+  async permissionsList() {
+    const ev = await this.request({ cmd: "permissions_list" }, (e) => e.type === "permissions_list", { timeoutMs: 15_000, label: "permissions_list" });
+    return sanitizePermissionTokens(ev.tokens);
+  }
+
+  /**
+   * Revoke one JIT grant. Revoking removes it from the persistent store; the
+   * engine also keeps an in-memory grant cache, so once idle we restart with
+   * `continue <id>` to drop that cache so the next call of the same tool goes
+   * through a fresh permission prompt. While a query is running the revoke
+   * command is still applied safely (the running turn's next use of the tool
+   * is denied); the restart is deferred until the engine is idle
+   * (_maybeResetPermissions).
+   */
+  async permissionsRevoke(id) {
+    const tid = String(id ?? "").trim();
+    if (!tid) throw new Error("permission id is required");
+    if (tid.length > 200) throw new Error("invalid permission id");
+    if (this.switching) throw new Error(this._mutationMessage());
+    this.switching = true;
+    this._mutationKind = "permissions";
+    try {
+      const from = this.events.length;
+      this.send({ cmd: "permissions_revoke", id: tid });
+      const ev = await this.waitFor((e) => e.type === "permissions_revoked", { from, timeoutMs: 15_000, label: "permissions_revoked" });
+      if (!ev.ok) throw new Error(ev.error || "permission revoke failed");
+      if (this.busy) {
+        this._permissionResetPending = true;
+        const tokens = await this.permissionsList().catch(() => []);
+        return { ok: true, id: tid, tokens, snapshot: null, restartDeferred: true };
+      }
+      const sid = this.sessionId || null;
+      let snapshot;
+      try {
+        snapshot = await this.start({ sessionId: sid });
+      } catch (err) {
+        throw new Error(`授权已撤销，但重启引擎失败：${err?.message ?? err}`);
+      }
+      const tokens = await this.permissionsList().catch(() => []);
+      return { ok: true, id: tid, tokens, snapshot, restartDeferred: false };
     } finally {
       this.switching = false;
       this._mutationKind = null;
