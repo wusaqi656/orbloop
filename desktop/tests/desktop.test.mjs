@@ -622,6 +622,9 @@ test("desktop renderer: the workspace label reads status.workspace.root only", (
 
   const html = readFileSync(join(REPO_ROOT, "desktop", "renderer", "index.html"), "utf-8");
   ok(/id="switch-workspace"[^>]*hidden/.test(html), "the switch starts hidden and is enabled by the Electron shell");
+  const css = readFileSync(join(REPO_ROOT, "desktop", "renderer", "styles.css"), "utf-8");
+  ok(css.includes(".workspace-picker[hidden] { display: none; }"), "web-mode picker is actually hidden: CSS display:flex must not override [hidden]");
+  ok(appJs.includes("运行中，先停止再切换工作区") && appJs.includes("blockedHint"), "busy/switching state is explained via the picker title (disabled button cannot toast)");
   // T1 workspace picker: folder icon + folder basename + action label; the long
   // engine path is only a tooltip/fallback, and the picker keeps the existing
   // no-renderer-path IPC contract.

@@ -249,8 +249,9 @@ function renderWorkspace() {
   if (nameEl) nameEl.textContent = name || "未选择";
   if (actionEl) actionEl.textContent = root ? "打开文件夹" : "选定工作区";
   if (picker && !picker.hidden) {
-    picker.title = root ? `${root}\n点击「打开文件夹」选定工作区（会新建会话）` : "选定工作区";
     picker.disabled = !!(state.busy || state.switching);
+    const blockedHint = state.switching ? "正在切换工作区…" : state.busy ? "运行中，先停止再切换工作区" : "";
+    picker.title = blockedHint || (root ? `${root}\n点击「打开文件夹」选定工作区（会新建会话）` : "选定工作区");
     picker.setAttribute("aria-label", root ? `当前工作区 ${name}，点击打开文件夹` : "选定工作区");
   }
 }
