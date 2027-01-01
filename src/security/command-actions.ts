@@ -94,6 +94,11 @@ function splitTopLevel(command: string): { segments: string[]; hasSubshell: bool
 
 interface Tokenized {
   tokens: string[];
+  /** Per token, per character of that token: true when the character came from
+   *  inside a quoted span. The tokenizer drops the quotes themselves, so this is
+   *  the only record of "quoted vs bare" left for the PowerShell comma split
+   *  (#127) — `'logs,node_modules'` is ONE path, `logs,node_modules` is two. */
+  quoted: boolean[][];
   redirects: string[];
   hasSubshell: boolean;
 }
@@ -103,43 +108,52 @@ interface Tokenized {
  *  quotes) and extracts > / >> redirection targets. */
 function tokenizeSegment(segment: string): Tokenized {
   const tokens: string[] = [];
+  const quoted: boolean[][] = [];
   const redirects: string[] = [];
   let cur = "";
+  let curQuoted: boolean[] = [];
   let quote: "'" | '"' | null = null;
   let hasSubshell = false;
   let expectRedirect: string | null = null; // "write" | "read"
-  const flush = () => { if (cur) { tokens.push(cur); cur = ""; } };
+  const add = (text: string, isQuoted: boolean) => {
+    cur += text;
+    for (let k = 0; k < text.length; k++) curQuoted.push(isQuoted);
+  };
+  const flush = () => {
+    if (cur) { tokens.push(cur); quoted.push(curQuoted); cur = ""; curQuoted = []; }
+  };
   const finishRedirect = () => {
     if (!expectRedirect) return;
     if (cur && !(expectRedirect === "write" && cur.startsWith("&"))) {
       if (expectRedirect === "write") redirects.push(cur);
     }
     cur = "";
+    curQuoted = [];
     expectRedirect = null;
   };
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i];
     const next = segment[i + 1];
-    if (quote === "'") { if (ch === "'") quote = null; else cur += ch; continue; }
+    if (quote === "'") { if (ch === "'") quote = null; else add(ch, true); continue; }
     if (quote === '"') {
-      if (ch === "\\" && (next === '"' || next === "\\" || next === "$" || next === "`")) { cur += next; i++; continue; }
+      if (ch === "\\" && (next === '"' || next === "\\" || next === "$" || next === "`")) { add(next, true); i++; continue; }
       if (ch === '"') { quote = null; continue; }
       if (ch === "`") hasSubshell = true;
       if (ch === "$" && next === "(") hasSubshell = true;
-      cur += ch;
+      add(ch, true);
       continue;
     }
     if (ch === "'" || ch === '"') { quote = ch; continue; }
     if (ch === "\\") {
-      if (next === " " || next === "\t" || next === '"' || next === "'" || next === "\\") { cur += next; i++; }
-      else cur += ch;
+      if (next === " " || next === "\t" || next === '"' || next === "'" || next === "\\") { add(next, false); i++; }
+      else add(ch, false);
       continue;
     }
-    if (ch === "`") { hasSubshell = true; cur += ch; continue; }
-    if (ch === "$" && next === "(") { hasSubshell = true; cur += ch; continue; }
+    if (ch === "`") { hasSubshell = true; add(ch, false); continue; }
+    if (ch === "$" && next === "(") { hasSubshell = true; add(ch, false); continue; }
     if (ch === ">" || ch === "<") {
       // fd prefix like 2> or &> belongs to the redirection, not the command.
-      if (/^\d+$/.test(cur)) cur = "";
+      if (/^\d+$/.test(cur)) { cur = ""; curQuoted = []; }
       flush();
       let op = ch;
       if (next === ch) { op += next; i++; }
@@ -151,11 +165,11 @@ function tokenizeSegment(segment: string): Tokenized {
       if (expectRedirect) { if (cur) finishRedirect(); } else flush();
       continue;
     }
-    if (expectRedirect) { cur += ch; continue; }
-    cur += ch;
+    if (expectRedirect) { add(ch, false); continue; }
+    add(ch, false);
   }
   if (expectRedirect) finishRedirect(); else flush();
-  return { tokens, redirects, hasSubshell };
+  return { tokens, quoted, redirects, hasSubshell };
 }
 
 const READ_ONLY_VERBS = new Set([
@@ -203,16 +217,102 @@ const GIT_MAY_DELETE_SUBS = new Set([
  *  can never see a removed file). */
 const DELETE_VERBS = new Set(["rm", "unlink", "rmdir", "rimraf", "del", "erase", "rd", "remove-item", "ri", "shred"]);
 
-function isFindDelete(args: string[]): boolean {
-  if (args.includes("-delete")) return true;
+/** PowerShell delete verbs (#125). Their operand is routinely a sub-expression
+ *  (`-Path (Join-Path …)`), a variable (`$env:X`) or pipeline input rather than a
+ *  path list, so the delete scan reports them as unverified instead of reading
+ *  the tokenizer's fragments as in-workspace paths. */
+const POWERSHELL_DELETE_VERBS = new Set(["remove-item", "ri"]);
+
+/** The same verbs PLUS PowerShell's own aliases for `Remove-Item` (#127 review).
+ *  `rm` in POSIX and `del`/`erase`/`rd`/`rmdir` in cmd take plain paths, so these
+ *  words only read as PowerShell deletes inside a `powershell`/`pwsh -Command`
+ *  string — see `deleteSpecFor()`'s `powerShell` option. */
+const POWERSHELL_DELETE_ALIASES = new Set(["remove-item", "ri", "rm", "del", "erase", "rd", "rmdir"]);
+
+/** An operand the tokenizer split out of a PowerShell expression. */
+function isPowerShellExpression(raw: string): boolean {
+  const t = raw.trim();
+  return t.startsWith("(") || t.startsWith("@(") || t.includes(")") || t.includes("$") || t.includes("::");
+}
+
+/**
+ * The words one PowerShell operand stands for (#127). PowerShell's `,` operator
+ * builds an array, so `build,node_modules` is two paths — but a comma INSIDE a
+ * quoted span is part of the value (`'logs,node_modules'` is ONE path), and so is
+ * a comma inside parentheses (`(Join-Path 'sub' 'x'),node_modules` splits only at
+ * the top level). The tokenizer already removed the quotes, where those two forms
+ * collapse into the same string, so the split reads its per-character quoted
+ * flags (`mask`) instead.
+ *
+ * Fail-closed by construction: a word whose quoting is not recoverable (written
+ * both quoted and bare, or produced by a form the tokenizer did not emit, e.g.
+ * `-Path:a,b`) is split on every comma — the pre-#127 reading, so it can only
+ * refuse more, never allow quietly; an operand whose commas are swallowed by a
+ * parenthesis left open returns null and the caller reports it as unverified.
+ */
+function powerShellWords(raw: string, masks?: ReadonlyMap<string, boolean[] | null>): string[] | null {
+  const mask = masks?.get(raw);
+  if (!mask) return raw.split(",").filter((w) => w.trim());
+  const words: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let hidden = false;
+  for (let i = 0; i < raw.length; i++) {
+    if (mask[i]) continue; // inside a quoted span: the comma is a file-name character
+    const ch = raw[i];
+    if (ch === "(") { depth++; continue; }
+    if (ch === ")") { if (depth > 0) depth--; continue; }
+    if (ch !== ",") continue;
+    if (depth > 0) { hidden = true; continue; } // `(Join-Path …)` keeps its own commas
+    const word = raw.slice(start, i).trim();
+    if (word) words.push(word);
+    start = i + 1;
+  }
+  // A `(` the tokenizer left open (it splits expressions on spaces) is reported
+  // as an unverified piece by the caller — unless its commas were swallowed with
+  // it, in which case the pieces themselves are unknown.
+  if (depth !== 0 && hidden) return null;
+  const last = raw.slice(start).trim();
+  if (last) words.push(last);
+  return words;
+}
+
+/** Every `-exec`/`-execdir` clause of a find command, as its inner argv. GNU find
+ *  runs the clauses in order, so `-exec echo {} \; -exec rm {} +` deletes through
+ *  the SECOND one — reading only the first is how `find <protected> -exec echo {}
+ *  \; -exec rm {} +` slipped past the gate (#127 review). */
+function findExecClauses(args: string[]): string[][] {
+  const clauses: string[][] = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] !== "-exec" && args[i] !== "-execdir") continue;
     const after = args.slice(i + 1);
     const end = after.findIndex((a) => a === ";" || a === "+");
-    const inner = skipPrefixes(end >= 0 ? after.slice(0, end) : after).rest;
-    if (inner.length && DELETE_VERBS.has(basenameLower(inner[0]))) return true;
+    clauses.push(skipPrefixes(end >= 0 ? after.slice(0, end) : after).rest);
   }
-  return false;
+  return clauses;
+}
+
+function isFindDelete(args: string[]): boolean {
+  if (args.includes("-delete")) return true;
+  return findExecClauses(args).some((inner) => inner.length > 0 && DELETE_VERBS.has(basenameLower(inner[0])));
+}
+
+/** The starting points of a find command: the words before its expression, with
+ *  GNU find's leading global options (`-H`/`-L`/`-P`, `-D debugopts`, `-Olevel`)
+ *  skipped — `find -L build …` starts at `build`, not at the workspace root
+ *  (#127 review). */
+function findStartDirs(args: string[]): string[] {
+  const starts: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-H" || a === "-L" || a === "-P") continue;
+    if (a === "-D") { i++; continue; } // `-D debugopts` takes its own word
+    if (/^-D./.test(a)) continue;
+    if (/^-O\d*$/.test(a)) continue; // `-O1`/`-O2`/`-O3` optimisation level
+    if (a.startsWith("-") || a === "!" || a === "(") break;
+    starts.push(a);
+  }
+  return starts.length > 0 ? starts : ["."];
 }
 
 const INTERPRETERS = new Set(["python", "python3", "python2", "py", "node", "nodejs", "deno", "bun", "ruby", "perl", "php", "tsx", "ts-node", "Rscript", "julia"]);
@@ -521,9 +621,16 @@ interface DeleteSpec {
   targets: string[];
   unresolvedOperands?: boolean;
   label: string;
+  /** Operands are PowerShell's: expressions/arrays rather than a plain path list. */
+  powerShell?: boolean;
 }
 
-function deleteSpecFor(verb: string, args: string[], allTokens: string[]): DeleteSpec | null {
+function deleteSpecFor(
+  verb: string,
+  args: string[],
+  allTokens: string[],
+  opts: { powerShell?: boolean } = {},
+): DeleteSpec | null {
   const v = verb.toLowerCase();
   let recursive = false;
   let targets: string[] = [];
@@ -585,22 +692,25 @@ function deleteSpecFor(verb: string, args: string[], allTokens: string[]): Delet
     label = "git clean";
   } else if (v === "find") {
     const del = args.indexOf("-delete");
-    const execIdx = args.findIndex((a) => a === "-exec" || a === "-execdir");
-    let execDelete = false;
-    if (execIdx >= 0) {
-      const after = args.slice(execIdx + 1);
-      const end = after.findIndex((a) => a === ";" || a === "+");
-      const inner = skipPrefixes(end >= 0 ? after.slice(0, end) : after).rest;
-      const innerHead = inner.length ? basenameLower(inner[0]) : "";
-      const innerSpec = deleteSpecFor(innerHead, inner.slice(1), inner);
-      execDelete = !!innerSpec?.recursive;
-    }
-    if (del < 0 && !execDelete) return null;
-    recursive = true;
-    const exprStart = args.findIndex((a) => a.startsWith("-") || a === "!" || a === "(");
-    targets = (exprStart < 0 ? args : args.slice(0, exprStart)).filter((a) => !a.startsWith("-"));
-    if (targets.length === 0) targets = ["."];
-    if (execDelete) unresolvedOperands = true; // find -exec rm {} + targets are discovered at runtime
+    // EVERY `-exec`/`-execdir` clause counts, not just the first (#127 review):
+    // `find node_modules -exec echo {} \; -exec rm {} +` deletes through the
+    // second clause. ANY delete verb counts, recursive or not (#125): the start
+    // directory is the operand the gate then judges.
+    const execSpecs = findExecClauses(args)
+      .map((inner) => deleteSpecFor(inner.length ? basenameLower(inner[0]) : "", inner.slice(1), inner))
+      .filter((spec): spec is DeleteSpec => spec !== null);
+    if (del < 0 && execSpecs.length === 0) return null;
+    // The classifier keeps its recursive-only remit (#125): `-delete` and
+    // `-exec rm -r` escalate, a non-recursive `-exec rm` does NOT — escalating it
+    // would add an approval to everyday cleanup (`find build -exec rm`) for no
+    // gain, because the static gate already judges the start directory.
+    recursive = del >= 0 || execSpecs.some((spec) => spec.recursive);
+    targets = findStartDirs(args);
+    // The inner command's operands (`{}`, stdin) are runtime data: only the start
+    // directory is statically judgeable, so the spec stays "unresolved" for the
+    // risk table while the gate still gets the start directory (see the collector
+    // call in analyzeTokens).
+    if (execSpecs.length > 0) unresolvedOperands = true;
   } else {
     return null;
   }
@@ -615,9 +725,15 @@ function deleteSpecFor(verb: string, args: string[], allTokens: string[]): Delet
     for (const variant of expandBraces(raw)) if (!expanded.includes(variant)) expanded.push(variant);
   }
   targets = expanded;
+  // PowerShell's delete operand is an expression or an array, not a path list —
+  // inside `powershell -Command` that includes the `Remove-Item` aliases
+  // (`rm`/`del`/`erase`/`rd`/`rmdir`) (#127 review). Outside that context those
+  // words keep their POSIX/cmd meaning, so plain `rm` stays a plain delete.
+  const powerShell = POWERSHELL_DELETE_VERBS.has(v)
+    || (opts.powerShell === true && POWERSHELL_DELETE_ALIASES.has(v));
   // Non-recursive deletes are still deletes: the risk table above only escalates
   // recursive ones, while the bash delete gate judges every operand.
-  return { recursive, targets, unresolvedOperands, label };
+  return { recursive, targets, unresolvedOperands, label, ...(powerShell ? { powerShell: true } : {}) };
 }
 
 function gitSubcommandArgs(args: string[]): { sub: string; rest: string[] } {
@@ -694,9 +810,25 @@ interface AnalyzeState {
   mtimePreserving: boolean;
   deletes: boolean;
   mayDelete: boolean;
+  /** Inside a `powershell`/`pwsh -Command` string: `rm`/`del`/`erase`/`rd`/`rmdir`
+   *  are `Remove-Item` aliases there (#127 review). */
+  powerShell: boolean;
+  /** The CURRENT segment's tokens → which characters were quoted (see
+   *  `Tokenized.quoted`), null when the same word appears with different
+   *  quoting. Kept only while `collectDelete` is installed (#127): the delete
+   *  scan is the one reader that has to tell `'a,b'` from `a,b`. */
+  quoteMasks?: ReadonlyMap<string, boolean[] | null>;
   /** Optional collector for the bash delete gate (#112): the same walk that
    *  classifies risk also hands back every delete operand it saw. */
   collectDelete?: (spec: DeleteSpec, cwd: string | null) => void;
+}
+
+/** Run `body` with the PowerShell-context flag set, then restore it (the walk is
+ *  a synchronous DFS, so save/restore is enough). */
+function withPowerShell(state: AnalyzeState, value: boolean, body: () => void): void {
+  const prev = state.powerShell;
+  state.powerShell = value;
+  try { body(); } finally { state.powerShell = prev; }
 }
 
 function bumpIntent(state: AnalyzeState, intent: WriteIntent): void {
@@ -748,22 +880,24 @@ function analyzeTokens(tokensIn: string[], cwd: string | null, state: AnalyzeSta
       return cwd ? resolve(cwd, expanded.path) : null;
     }
 
-    // Wrappers: analyze the inner command (and keep write intent).
+    // Wrappers: analyze the inner command (and keep write intent). The
+    // PowerShell-context flag is set per wrapper so `rm`/`del`/… are read as
+    // Remove-Item aliases only inside a PowerShell string (#127 review).
     if ((head === "cmd" || head === "cmd.exe") && args.some((a) => /^\/[ck]$/i.test(a))) {
       const idx = args.findIndex((a) => /^\/[ck]$/i.test(a));
       const inner = args.slice(idx + 1).join(" ");
-      analyzeString(inner, cwd, state);
+      withPowerShell(state, false, () => analyzeString(inner, cwd, state));
       return cwd;
     }
     if ((head === "powershell" || head === "pwsh") && args.some((a) => /^-(?:command|cmd|c)$/i.test(a) || /^-(?:command|cmd)$/i.test(a))) {
       const idx = args.findIndex((a) => /^-(?:command|cmd|c)$/i.test(a));
-      analyzeString(args.slice(idx + 1).join(" "), cwd, state);
+      withPowerShell(state, true, () => analyzeString(args.slice(idx + 1).join(" "), cwd, state));
       return cwd;
     }
     if (["bash", "sh", "zsh", "dash", "ksh", "fish"].includes(head)) {
       const ci = args.findIndex((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
       if (ci >= 0 && args[ci + 1] !== undefined) {
-        analyzeString(args[ci + 1], cwd, state);
+        withPowerShell(state, false, () => analyzeString(args[ci + 1], cwd, state));
         return cwd;
       }
     }
@@ -777,7 +911,7 @@ function analyzeTokens(tokensIn: string[], cwd: string | null, state: AnalyzeSta
       if (inner.length === 0) return cwd;
       // stdin-derived targets are unknown: recursive deletes via xargs fail closed.
       const innerHead = basenameLower(inner[0]);
-      const innerSpec = deleteSpecFor(innerHead, inner.slice(1), inner);
+      const innerSpec = deleteSpecFor(innerHead, inner.slice(1), inner, { powerShell: state.powerShell });
       if (innerSpec?.recursive) { analyzeDelete({ ...innerSpec, unresolvedOperands: true }, cwd, state); return cwd; }
       analyzeTokens(inner, cwd, state, { unresolvedOperands: true });
       return cwd;
@@ -810,11 +944,13 @@ function analyzeTokens(tokensIn: string[], cwd: string | null, state: AnalyzeSta
     }
 
     // Recursive deletes and path risk.
-    const spec = deleteSpecFor(head, args, rest);
+    const spec = deleteSpecFor(head, args, rest, { powerShell: state.powerShell });
     if (spec) {
-      // Runtime-produced targets (xargs, find -exec) stay on the gap ledger —
-      // one record per construct instead of a second ledger.
-      if (state.collectDelete && !opts.unresolvedOperands && !spec.unresolvedOperands) state.collectDelete(spec, cwd);
+      // Runtime-produced targets (xargs) stay on the gap ledger — one record per
+      // construct instead of a second ledger. `find -exec` is collected anyway:
+      // its start directory IS on the command line, only the inner operands are
+      // not (#125), and that directory is what judgeBashDeletePath() sees.
+      if (state.collectDelete && !opts.unresolvedOperands) state.collectDelete(spec, cwd);
       if (spec.recursive) analyzeDelete(opts.unresolvedOperands ? { ...spec, unresolvedOperands: true } : spec, cwd, state);
     }
     if (DELETE_VERBS.has(head.toLowerCase()) || (head.toLowerCase() === "find" && isFindDelete(args))) {
@@ -826,6 +962,20 @@ function analyzeTokens(tokensIn: string[], cwd: string | null, state: AnalyzeSta
   } finally {
     state.depth--;
   }
+}
+
+/** One segment's quoting map for the delete scan (#127): token text → which of
+ *  its characters were quoted. Only tokens that hold a comma can ever need it;
+ *  a word written twice with different quoting becomes null ("do not know"),
+ *  which the splitter reads the fail-closed way. */
+function quoteMasksOf(t: Tokenized): ReadonlyMap<string, boolean[] | null> {
+  const masks = new Map<string, boolean[] | null>();
+  for (let i = 0; i < t.tokens.length; i++) {
+    const text = t.tokens[i];
+    if (!text.includes(",")) continue;
+    masks.set(text, masks.has(text) ? null : (t.quoted[i] ?? []));
+  }
+  return masks;
 }
 
 function analyzeString(command: string, cwd: string | null, state: AnalyzeState): void {
@@ -842,6 +992,8 @@ function analyzeString(command: string, cwd: string | null, state: AnalyzeState)
       if (state.intent !== "write") bumpIntent(state, "write");
       if (t.redirects.some((r) => /[$*?[\]`~%]/.test(r))) state.unknownOutput = true;
     }
+    // Only the delete scan needs to tell a quoted comma from an array comma.
+    if (state.collectDelete) state.quoteMasks = quoteMasksOf(t);
     cur = analyzeTokens(t.tokens, cur, state);
   }
 }
@@ -858,6 +1010,7 @@ function initialState(ctx: ActionContext): { state: AnalyzeState; startCwd: stri
   const state: AnalyzeState = {
     intent: "none", depth: 0, ctx: { workspaceRoot, home }, home,
     hasSubshell: false, balanced: true, hasChain: false, unknownOutput: false, mtimePreserving: false, deletes: false, mayDelete: false,
+    powerShell: false,
   };
   return { state, startCwd };
 }
@@ -925,34 +1078,71 @@ interface DeleteTargetScan {
  * consume this, so `rm -rf node_modules/*` is read one way only, and the gate
  * feeds `judgeBashDeletePath()` instead of re-deriving a second list.
  *
- * Operands produced at runtime (`xargs rm`, `find -exec rm`) are NOT reported
- * here: the gate's gap line is their single record, not a second ledger. Scripts
- * (`sh clean.sh`, `npm run clean`) and other commands that may delete from code
- * the command line does not show are out of scope for the same reason.
+ * `find … -exec <delete verb>` reports its START directory (#125) — that word is
+ * on the command line; only the inner operands (`{}`, stdin) are runtime data.
+ *
+ * Operands produced at runtime (`xargs rm`) are NOT reported here: the gate's gap
+ * line is their single record, not a second ledger. Scripts (`sh clean.sh`,
+ * `npm run clean`) and other commands that may delete from code the command line
+ * does not show are out of scope for the same reason.
  */
 export function scanDeleteTargets(command: string, ctx: ActionContext = {}): DeleteTargetScan {
   const scan: DeleteTargetScan = { targets: [], globs: [], unverified: [] };
   if (!command || !command.trim()) return scan;
   const { state, startCwd } = initialState(ctx);
   state.collectDelete = (spec: DeleteSpec, cwd: string | null): void => {
+    // PowerShell delete verbs (#125, #127): `Remove-Item -Path (Join-Path …)`,
+    // `Remove-Item $env:X`, `Get-ChildItem … | Remove-Item` and — inside a
+    // PowerShell string — the aliases `rm`/`del`/`erase`/`rd`/`rmdir` hand the
+    // verb a runtime expression (or nothing) instead of a path list. Reading the
+    // tokenizer's fragments (`(Join-Path`, `x)`, `sub`) as in-workspace literal
+    // paths claims a check that never happened — a fragment ending in `.git)`
+    // then reads as allowed, which is worse than saying "unverified".
+    const ps = spec.powerShell === true;
+    if (ps && spec.targets.length === 0) {
+      scan.unverified.push(`${spec.label}：命令行上没有目标（管道/运行时产生），删除目标未验证`);
+      return;
+    }
     if (spec.targets.length === 0) return;
     for (const raw of spec.targets) {
-      const op = staticOperand(raw, cwd, state.home);
-      if (op.unresolved || !op.path) {
-        scan.unverified.push(`${spec.label}：${op.unresolved ?? `无法判定 ${raw}`}`);
+      // The comma split comes FIRST (#127 review): PowerShell's comma operator
+      // builds an array, and `(Join-Path 'sub' 'x'),node_modules` tokenizes into
+      // ONE word — judging that whole word as an expression dropped the
+      // `node_modules` riding along in it. Only a PowerShell operand is split: in
+      // POSIX/cmd a comma is an ordinary file-name character. The split is also
+      // quote-aware (#127 follow-up): `Remove-Item 'logs,node_modules'` is ONE
+      // path, so a comma inside a quoted span (or inside parentheses) is not a
+      // separator — see `powerShellWords()`.
+      const words = ps ? powerShellWords(raw, state.quoteMasks) : [raw];
+      if (!words) {
+        scan.unverified.push(`${spec.label}：操作数 ${raw} 的括号不配对，删除目标未验证`);
         continue;
       }
-      if (op.glob) scan.globs.push(raw);
-      // Only a NARROWED glob at the workspace root stays allowed (`rm -f *.log`,
-      // the #112 decision): it matches ordinary entries of the writable root.
-      // Everything else over the root is judged — `*`, `*/`, `*/*.log`,
-      // `[a-z]*`, `*modules`, and any glob that resolves to a guarded name.
-      if (op.glob && op.narrowed && isWorkspaceRootPath(op.path)) continue;
-      scan.targets.push({
-        verb: spec.label, raw, path: op.path, recursive: spec.recursive,
-        glob: op.glob, matchesAll: op.matchesAll,
-        ...(op.foreign ? { foreign: true } : {}),
-      });
+      for (const word of words) {
+        // One expression operand is unverified ON ITS OWN: the other operands are
+        // still literal and still judged, so `… (Join-Path 'sub' 'x'), node_modules`
+        // keeps judging `node_modules` instead of dropping the whole spec.
+        if (ps && isPowerShellExpression(word)) {
+          scan.unverified.push(`${spec.label}：操作数是 PowerShell 表达式（${word}），删除目标未验证`);
+          continue;
+        }
+        const op = staticOperand(word, cwd, state.home);
+        if (op.unresolved || !op.path) {
+          scan.unverified.push(`${spec.label}：${op.unresolved ?? `无法判定 ${word}`}`);
+          continue;
+        }
+        if (op.glob) scan.globs.push(word);
+        // Only a NARROWED glob at the workspace root stays allowed (`rm -f *.log`,
+        // the #112 decision): it matches ordinary entries of the writable root.
+        // Everything else over the root is judged — `*`, `*/`, `*/*.log`,
+        // `[a-z]*`, `*modules`, and any glob that resolves to a guarded name.
+        if (op.glob && op.narrowed && isWorkspaceRootPath(op.path)) continue;
+        scan.targets.push({
+          verb: spec.label, raw: word, path: op.path, recursive: spec.recursive,
+          glob: op.glob, matchesAll: op.matchesAll,
+          ...(op.foreign ? { foreign: true } : {}),
+        });
+      }
     }
   };
   analyzeString(command, startCwd, state);
