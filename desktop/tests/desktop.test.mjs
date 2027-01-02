@@ -655,6 +655,7 @@ test("desktop renderer: the workspace label reads status.workspace.root only", (
   ok(appJs.includes(`async function loadDesktopState()`), "desktop state loader exists");
   ok(appJs.includes(`async function switchRecentWorkspace(index)`), "recent switch uses an index");
   ok(appJs.includes(`requestWorkspaceSwitch("recent", i)`), "recent menu requests a switch by index");
+  ok(!appJs.includes('class: "ri-path"') && !appJs.includes('class: "wr-path"'), "recent lists show folder names only; full path stays in the title/tooltip");
   ok(appJs.includes(`if (noWorkspaceSelected()) return;`), "send is blocked while no workspace is selected");
   ok(appJs.includes(`请先选定工作区`), "composer hint points at picking a workspace");
   ok(appJs.includes(`welcome.hidden = !noWs;`), "welcome toggles on no-workspace state");

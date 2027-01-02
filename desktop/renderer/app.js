@@ -290,7 +290,6 @@ function renderRecentWorkspaces() {
           onclick: () => { state.recentMenuOpen = false; renderRecentWorkspaces(); requestWorkspaceSwitch("recent", i); },
         },
           h("span", { class: "ri-name", text: workspaceFolderName(p) || p }),
-          h("span", { class: "ri-path", text: p }),
         ));
       }
     }
@@ -315,7 +314,6 @@ function renderRecentWorkspaces() {
         onclick: () => requestWorkspaceSwitch("recent", i),
       },
         h("span", { class: "wr-name", text: workspaceFolderName(p) || p }),
-        h("span", { class: "wr-path", text: p }),
       ));
     }
   }

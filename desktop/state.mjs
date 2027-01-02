@@ -3,6 +3,8 @@
 //
 // Node built-ins only. Nothing here touches config.yaml / security.workspaceRoot,
 // and nothing is written outside the data home (ORBLOOP_DATA_HOME or ~/.orbloop).
+// Handoff for feedback collection (#82 / #89 D5): desktop-state.json contains
+// absolute workspace paths and must be excluded from any feedback pack.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
