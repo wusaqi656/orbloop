@@ -1189,6 +1189,8 @@ test("desktop permission mode: external ORBLOOP_PERMISSION_MODE is reported and 
     assert.equal(got.status, 200);
     assert.equal(got.data.config.permissionMode, "accept-edits");
     assert.equal(got.data.permissionEnvOverride, true, "the UI is told an external env override exists");
+    const snap0 = await api(desktop, "/api/snapshot");
+    assert.equal(snap0.data.permissionEnvOverride, true, "snapshot carries the env override so the status bar can warn without opening settings");
 
     const saved = await api(desktop, "/api/permission-mode", { mode: "ask" });
     assert.equal(saved.status, 200, JSON.stringify(saved.data));
@@ -1376,6 +1378,8 @@ test("desktop renderer: permission mode and session authorization settings (stat
   ok(appJs.includes("取消（默认）"), "cancel is the default button on the bypass confirm");
   ok(appJs.includes("不是沙箱"), "bypass warning explains it is not a sandbox");
   ok(appJs.includes("ORBLOOP_PERMISSION_MODE"), "external env override is explained in the UI");
+  ok(appJs.includes("env 覆盖权限"), "status bar shows an env-override warning chip without opening settings");
+  ok(appJs.includes("下次打开仍是 bypass"), "bypass confirmation states the persistent write");
   ok(appJs.includes("function renderSettingsAuthTab(body)"), "session authorization tab renderer exists");
   ok(appJs.includes(`api("/api/permissions")`), "token list is fetched from GET /api/permissions");
   ok(appJs.includes(`api("/api/permissions/revoke", { id: tok.tokenId })`), "revoke calls POST /api/permissions/revoke with the token id only");
@@ -1389,8 +1393,153 @@ test("desktop renderer: permission mode and session authorization settings (stat
   ok(bridge.includes("async setPermissionMode(mode)") && bridge.includes("async permissionsList()") && bridge.includes("async permissionsRevoke(id)"), "bridge methods exist");
   ok(bridge.includes("_maybeResetPermissions"), "busy-time revoke resets permissions after the run");
   ok(bridge.includes("permissionEnvOverride"), "external env override is captured");
+  ok(bridge.includes("permissionEnvOverride: this.permissionEnvOverride"), "snapshot exposes the env override");
 
   const serverJs = readFileSync(join(REPO_ROOT, "desktop", "server.mjs"), "utf-8");
   ok(serverJs.includes(`case "/api/permission-mode"`) && serverJs.includes(`case "/api/permissions"`) && serverJs.includes(`case "/api/permissions/revoke"`), "permission routes exist");
   ok(serverJs.includes("permissionEnvOverride: bridge.permissionEnvOverride"), "config GET reports the external env override");
+});
+
+
+test("desktop permission mode: a failed restart rolls back the written config and pinned env", { timeout: 240_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "ouro-desktop-permrollback-"));
+  const home = join(root, "data");
+  const work = join(root, "work");
+  mkdirSync(join(work, ".orbloop"), { recursive: true });
+  const cfgPath = join(work, ".orbloop", "config.yaml");
+  writeFileSync(cfgPath, [
+    "providers:",
+    "  - name: deepseek",
+    "    type: openai",
+    '    apiKey: "${DEEPSEEK_API_KEY}"',
+    "    baseUrl: https://api.deepseek.com",
+    "    models: [deepseek-v4-flash]",
+    "permissions:",
+    "  defaultMode: ask",
+    "",
+  ].join("\n"), "utf-8");
+  const before = readFileSync(cfgPath);
+  let desktop;
+  try {
+    desktop = await createDesktopServer({
+      workspace: work, port: 0,
+      env: {
+        ORBLOOP_DATA_HOME: home,
+        ORBLOOP_TEST: "1",
+        ORBLOOP_TEST_PROVIDER_MODULE: join(ROOT, "tests2", "helpers", "engine-protocol-provider.ts"),
+        DEEPSEEK_API_KEY: "sk-test-isolated-not-a-real-key",
+        ORBLOOP_PERMISSION_MODE: "",
+      },
+    });
+    const origStart = desktop.bridge.start.bind(desktop.bridge);
+    desktop.bridge.start = async () => { throw new Error("simulated restart failure"); };
+    try {
+      await assert.rejects(() => desktop.bridge.setPermissionMode("bypass"), /已回滚为 ask.*simulated restart failure/);
+    } finally {
+      desktop.bridge.start = origStart;
+    }
+    assert.equal(desktop.bridge.env.ORBLOOP_PERMISSION_MODE, "", "pinned env restored to its pre-call value");
+    assert.equal(Buffer.compare(before, readFileSync(cfgPath)), 0, "config.yaml restored byte-for-byte");
+    assert.equal(desktop.bridge.switching, false, "lock released after rollback");
+    assert.equal(desktop.bridge._mutationKind, null);
+    assert.equal((await api(desktop, "/api/status")).data.status.permissionMode, "ask", "old mode is still the effective one");
+    // A later save with a working start succeeds normally.
+    const ok = await api(desktop, "/api/permission-mode", { mode: "accept-edits" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.data));
+    assert.equal(ok.data.snapshot.status.permissionMode, "accept-edits");
+    assert.equal(desktop.bridge.env.ORBLOOP_PERMISSION_MODE, "accept-edits");
+    assert.match(readFileSync(cfgPath, "utf-8"), /defaultMode: ["']?accept-edits["']?/);
+  } finally {
+    try { await desktop?.close(); } catch { /* cleanup */ }
+    cleanupDir(root);
+  }
+});
+
+test("desktop permissions: busy revoke racing with query completion still triggers the deferred permission reset", { timeout: 300_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "ouro-desktop-permrace-"));
+  const home = join(root, "data");
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  let desktop;
+  try {
+    desktop = await createDesktopServer({
+      workspace: work, port: 0,
+      env: {
+        ORBLOOP_DATA_HOME: home,
+        ORBLOOP_TEST: "1",
+        ORBLOOP_TEST_PROVIDER_MODULE: join(ROOT, "tests2", "helpers", "engine-slow-permission-provider.ts"),
+        ORBLOOP_TEST_PROVIDER_DELAY_MS: "1500",
+        DEEPSEEK_API_KEY: "sk-test-isolated-not-a-real-key",
+        ORBLOOP_PERMISSION_MODE: "",
+      },
+    });
+    const firstSession = desktop.bridge.sessionId;
+    assert.ok(firstSession);
+
+    // Grant "this tool for the session".
+    const from1 = desktop.bridge.events.length;
+    const q1 = await api(desktop, "/api/query", { text: "write probe" });
+    assert.equal(q1.status, 200);
+    const req1 = await desktop.bridge.waitFor((e) => e.type === "permission_request" && e.id, { from: from1, timeoutMs: 45_000, label: "race perm grant" });
+    await api(desktop, "/api/permission", { id: req1.id, allow: true, scope: "session" });
+    await desktop.bridge.waitFor((e) => e.type === "done" && e.id === q1.data.id, { from: from1, timeoutMs: 60_000, label: "race grant done" });
+    const token = (await api(desktop, "/api/permissions")).data.tokens[0];
+    assert.ok(token, "session grant should be listed");
+
+    // Make permissionsList() (called by the busy branch of permissionsRevoke)
+    // stay in flight until the running query has finished, forcing the race.
+    const origList = desktop.bridge.permissionsList.bind(desktop.bridge);
+    let holdList = true;
+    let releaseList;
+    const listGate = new Promise((r) => { releaseList = r; });
+    desktop.bridge.permissionsList = async () => {
+      if (holdList) { holdList = false; await listGate; return []; }
+      return origList();
+    };
+    const resetPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("permission-reset event timeout")), 45_000);
+      desktop.bridge.once("permission-reset", (info) => { clearTimeout(timer); resolve(info); });
+    });
+
+    const q2 = await api(desktop, "/api/query", { text: "slow query racing revoke" });
+    assert.equal(q2.status, 200);
+    const q2Done = new Promise((resolve) => {
+      const handler = (ev) => { if (ev.type === "done" && ev.id === q2.data.id) { desktop.bridge.off("event", handler); resolve(ev); } };
+      desktop.bridge.on("event", handler);
+    });
+    const revPromise = api(desktop, "/api/permissions/revoke", { id: token.tokenId });
+
+    // Wait until the revoke took the busy branch (pending set, lock held, blocked in permissionsList).
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !desktop.bridge._permissionResetPending) await sleep(25);
+    assert.equal(desktop.bridge._permissionResetPending, true, "busy revoke set the deferred reset flag");
+    assert.equal(desktop.bridge.switching, true, "revoke holds the mutation lock while permissionsList is in flight");
+
+    await q2Done;
+    assert.equal(desktop.bridge.busy, false, "query finished while the revoke still held the lock");
+    assert.equal(desktop.bridge.switching, true, "revoke still holds the lock until it returns");
+    releaseList();
+    const rev = await revPromise;
+    assert.equal(rev.status, 200, JSON.stringify(rev.data));
+    assert.equal(rev.data.restartDeferred, true);
+    // The finally block must trigger the deferred reset now that the lock is free.
+    const reset = await resetPromise;
+    assert.equal(reset.ok, true, JSON.stringify(reset));
+    assert.equal(desktop.bridge.sessionId, firstSession, "deferred reset keeps the same session");
+    assert.equal(desktop.bridge.switching, false);
+    assert.equal(desktop.bridge._permissionResetPending, false, "deferred reset consumed the pending flag");
+    desktop.bridge.permissionsList = origList;
+
+    // The next call of the revoked tool asks again after the deferred reset.
+    const from3 = desktop.bridge.events.length;
+    const q3 = await api(desktop, "/api/query", { text: "after race" });
+    assert.equal(q3.status, 200);
+    const asked = await desktop.bridge.waitFor((e) => e.type === "permission_request" && e.id, { from: from3, timeoutMs: 45_000, label: "re-ask after race" });
+    assert.equal(asked.tool, "orbloop_write");
+    await api(desktop, "/api/permission", { id: asked.id, allow: false, scope: "one-shot" });
+    await desktop.bridge.waitFor((e) => e.type === "done" && e.id === q3.data.id, { from: from3, timeoutMs: 60_000, label: "race done3" });
+  } finally {
+    try { await desktop?.close(); } catch { /* cleanup */ }
+    cleanupDir(root);
+  }
 });

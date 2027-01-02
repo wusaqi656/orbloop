@@ -26,6 +26,7 @@ const state = {
   context: null,
   pendingPermissions: [],
   pendingAsks: [],
+  permissionEnvOverride: false,
   pendingDelete: null,
   activeFile: null,
   activeView: "files",
@@ -318,6 +319,13 @@ function renderStatus() {
     wrap.append(statusChip(`cost ${fmtUsd(cost.dayUsd)}${cap > 0 ? " / " + fmtUsd(cap) : ""}`));
   }
   if (status.permissionMode) wrap.append(statusChip(`mode ${status.permissionMode}`));
+  if (state.permissionEnvOverride) {
+    wrap.append(h("span", {
+      class: "chip warn",
+      title: "检测到外部环境变量 ORBLOOP_PERMISSION_MODE：它优先于 config.yaml；在设置里保存权限模式只覆盖本次桌面会话及其重启，下次启动桌面仍以该环境变量为准。",
+      text: "env 覆盖权限",
+    }));
+  }
   const busy = state.busy || status.busy;
   wrap.append(statusChip(busy ? (status.state === "reasoning" ? "思考中…" : "运行中…") : "空闲", busy ? "warn" : ""));
   if (status.queued > 0) wrap.append(statusChip(`排队 ${status.queued}`));
@@ -568,6 +576,7 @@ function applySnapshot(snap, { replaceChat = true } = {}) {
   state.queryId = snap.queryId || null;
   state.pendingPermissions = Array.isArray(snap.pendingPermissions) ? snap.pendingPermissions : [];
   state.pendingAsks = Array.isArray(snap.pendingAsks) ? snap.pendingAsks : [];
+  if (typeof snap.permissionEnvOverride === "boolean") state.permissionEnvOverride = snap.permissionEnvOverride;
   state.pendingDelete = null;
   if (replaceChat) {
     state.chat = chatFromHistory(snap.history || []);
@@ -1334,7 +1343,7 @@ function renderSettingsPermissionsTab(body) {
       h("div", { text: `当前：${current}` }),
       h("div", { class: "settings-hint", text: "保存会写入当前工作区的 .orbloop/config.yaml（permissions.defaultMode），并重启引擎（保留当前会话）。不写用户级 ~/.orbloop。" }),
       data.permissionEnvOverride
-        ? h("div", { class: "settings-notice bad", text: "检测到外部环境变量 ORBLOOP_PERMISSION_MODE：保存后会以你选择的模式覆盖它（仅本次桌面会话及其重启）。" })
+        ? h("div", { class: "settings-notice bad", text: "检测到外部环境变量 ORBLOOP_PERMISSION_MODE：保存后会以你选择的模式覆盖它（仅本次桌面会话及其重启；下次重新启动桌面时该环境变量仍优先）。" })
         : null,
     ),
   ));
@@ -1372,7 +1381,7 @@ function renderSettingsPermissionsTab(body) {
     const cancelBtn = h("button", { class: "primary", text: "取消（默认）", disabled: st.saving, onclick: () => { st.permConfirm = null; renderSettings(); } });
     const okBtn = h("button", { class: "danger-ghost", text: st.saving ? "保存中…" : "确认启用 bypass", disabled: st.saving, onclick: savePermissionMode });
     body.append(h("div", { class: "settings-section bypass-confirm" },
-      h("div", { class: "settings-notice bad", text: "⚠ 确认启用 bypass？bypass 会自动放行所有危险工具询问（包括 bash 等），等于把本机交给模型；系统路径保护等硬性保护仍在，但不是沙箱。" }),
+      h("div", { class: "settings-notice bad", text: "⚠ 确认启用 bypass？bypass 会自动放行所有危险工具询问（包括 bash 等），等于把本机交给模型；系统路径保护等硬性保护仍在，但不是沙箱。保存后写入当前工作区 config.yaml，下次打开仍是 bypass（若桌面被外部 ORBLOOP_PERMISSION_MODE 覆盖则以该环境变量为准）。" }),
       h("div", { class: "settings-actions" }, cancelBtn, okBtn),
     ));
   }
@@ -1408,11 +1417,12 @@ async function savePermissionMode() {
     };
     st.draft = settingsClone(r.config);
     st.permDraft = r.mode;
+    state.permissionEnvOverride = r.envOverride != null ? !!r.envOverride : !!state.permissionEnvOverride;
     if (r.snapshot) applySnapshot(r.snapshot, { replaceChat: true });
     clearBanner();
     st.notice = {
       kind: "ok",
-      text: `权限模式已切换为 ${r.mode} 并重启引擎（当前会话已保留）。${r.envOverride ? "\n检测到外部环境变量 ORBLOOP_PERMISSION_MODE：本次桌面会话已覆盖为所选模式。" : ""}`,
+      text: `权限模式已切换为 ${r.mode} 并重启引擎（当前会话已保留）。${r.envOverride ? "\n检测到外部环境变量 ORBLOOP_PERMISSION_MODE：本次桌面会话已覆盖为所选模式（下次启动桌面时该环境变量仍优先）。" : ""}`,
     };
   } catch (e) {
     st.notice = { kind: "bad", text: `保存权限模式失败：${e.message}` };
@@ -1537,6 +1547,10 @@ function askConfirmKey() {
 
 function applySettingsResponse(r) {
   const st = state.settings;
+  if (typeof r.permissionEnvOverride === "boolean") {
+    state.permissionEnvOverride = r.permissionEnvOverride;
+    renderStatus();
+  }
   st.data = {
     config: r.config, keyStatus: r.keyStatus, paths: r.paths,
     permissionEnvOverride: r.permissionEnvOverride != null ? !!r.permissionEnvOverride : !!(st.data && st.data.permissionEnvOverride),
@@ -1619,12 +1633,14 @@ async function openSettings() {
     st.draft = settingsClone(r.config);
     const first = (st.draft.providers || []).find((p) => p.apiKeyEnv);
     st.keyEnv = first ? first.apiKeyEnv : "";
+    if (typeof r.permissionEnvOverride === "boolean") state.permissionEnvOverride = r.permissionEnvOverride;
     const cur = state.status?.permissionMode || (r.config && r.config.permissionMode) || "ask";
     st.permDraft = ["ask", "accept-edits", "bypass"].includes(cur) ? cur : "ask";
   } catch (e) {
     st.error = `读取设置失败：${e.message}`;
   }
   st.loading = false;
+  renderStatus();
   renderSettings();
   if (st.open && st.tab === "auth") void loadPermissionTokens();
 }

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSpawnOptions, engineEntryPath, tsxCliPath } from "../bin/launch.js";
@@ -316,6 +316,7 @@ export class EngineBridge extends EventEmitter {
       pendingPermissions: [...this.pendingPermissions.values()],
       pendingAsks: [...this.pendingAsks.values()],
       engineAlive: !!this.child,
+      permissionEnvOverride: this.permissionEnvOverride,
     };
   }
 
@@ -843,14 +844,32 @@ export class EngineBridge extends EventEmitter {
     this._mutationKind = "permissions";
     const hadOwn = Object.prototype.hasOwnProperty.call(this.env, "ORBLOOP_PERMISSION_MODE");
     const previousEnv = this.env.ORBLOOP_PERMISSION_MODE;
-    this.env.ORBLOOP_PERMISSION_MODE = m;
+    const cfgPath = join(this.workspace, ".orbloop", "config.yaml");
+    const prevConfigRaw = existsSync(cfgPath) ? readFileSync(cfgPath) : null;
+    const restoreEnv = () => {
+      if (hadOwn && previousEnv !== undefined) this.env.ORBLOOP_PERMISSION_MODE = previousEnv;
+      else delete this.env.ORBLOOP_PERMISSION_MODE;
+    };
+    const restoreConfig = () => {
+      if (prevConfigRaw === null) {
+        if (existsSync(cfgPath)) unlinkSync(cfgPath);
+      } else {
+        writeFileSync(cfgPath, prevConfigRaw, { mode: 0o600 });
+      }
+    };
     try {
+      const before = await this.configGet().catch(() => null);
+      const rawOld = before && before.permissions && typeof before.permissions === "object" ? before.permissions.defaultMode : "";
+      const oldEffective = String(rawOld ?? "").trim();
+      const previousMode = PERMISSION_MODES.includes(oldEffective)
+        ? oldEffective
+        : (PERMISSION_MODES.includes(this.status?.permissionMode) ? this.status.permissionMode : "ask");
+      this.env.ORBLOOP_PERMISSION_MODE = m;
       let saved;
       try {
         saved = await this.configSet({ config: { permissions: { defaultMode: m } } });
       } catch (err) {
-        if (hadOwn) this.env.ORBLOOP_PERMISSION_MODE = previousEnv;
-        else delete this.env.ORBLOOP_PERMISSION_MODE;
+        restoreEnv();
         throw err;
       }
       const sid = this.sessionId;
@@ -858,7 +877,17 @@ export class EngineBridge extends EventEmitter {
       try {
         snapshot = await this.start({ sessionId: sid || null });
       } catch (err) {
-        throw new Error(`权限模式已写入，但重启引擎失败：${err?.message ?? err}`);
+        // A failed restart must not leave the new mode active on disk while the
+        // UI reports failure (e.g. ask -> bypass failing would silently stay
+        // bypass next launch). Restore the pinned env and the exact project
+        // config bytes written before this call.
+        restoreEnv();
+        try {
+          restoreConfig();
+        } catch (rbErr) {
+          throw new Error(`重启引擎失败且配置回滚失败（${rbErr?.message ?? rbErr}）；环境变量已恢复为旧模式 ${previousMode}，本次桌面会话仍按旧模式运行，下次启动桌面后才会按文件中新写入的模式生效：${err?.message ?? err}`);
+        }
+        throw new Error(`重启引擎失败，已回滚为 ${previousMode}（配置与环境变量已恢复）：${err?.message ?? err}`);
       }
       // Re-read from the restarted child: the saved config from before the
       // restart still reflects the old child env's override, if any.
@@ -914,6 +943,10 @@ export class EngineBridge extends EventEmitter {
     } finally {
       this.switching = false;
       this._mutationKind = null;
+      // If a busy-time revoke deferred the restart and the running query
+      // finished while this call still held the lock, the done/state handler
+      // could not start the reset; trigger it now that the lock is released.
+      if (this._permissionResetPending) this._maybeResetPermissions();
     }
   }
 }
