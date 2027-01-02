@@ -907,6 +907,70 @@ test("desktop renderer: engine failure/exit banner with restart, no misleading r
   const bridge = readFileSync(join(REPO_ROOT, "desktop", "bridge.mjs"), "utf-8");
   ok(bridge.includes("const isCurrent = () => this.child === child && this._generation === generation;"), "child events are generation-guarded");
   ok(bridge.includes("async restart()"), "bridge exposes restart()");
-  ok(bridge.includes("return this.start({ sessionId: this.sessionId || null });"), "restart resumes the current session");
+  ok(bridge.includes("return await this.start({ sessionId: this.sessionId || null });"), "restart resumes the current session");
   ok(bridge.includes("engineError: this.engineError"), "snapshot carries engineError");
+});
+
+test("desktop engine restart: restart holds the shared mutation lock; concurrent restart/newSession/query rejected", { timeout: 240_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "ouro-desktop-restart-lock-"));
+  const home = join(root, "data");
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  let desktop;
+  try {
+    desktop = await createDesktopServer({
+      workspace: work, port: 0,
+      env: {
+        ORBLOOP_DATA_HOME: home,
+        ORBLOOP_TEST: "1",
+        ORBLOOP_TEST_PROVIDER_MODULE: join(ROOT, "tests2", "helpers", "engine-protocol-provider.ts"),
+        DEEPSEEK_API_KEY: "sk-test-isolated-not-a-real-key",
+      },
+    });
+    const firstSession = desktop.bridge.sessionId;
+    const origStart = desktop.bridge.start.bind(desktop.bridge);
+    let startCalls = 0;
+    desktop.bridge.start = async (...args) => {
+      startCalls++;
+      await sleep(300);
+      return origStart(...args);
+    };
+    try {
+      const p1 = api(desktop, "/api/engine/restart", {});
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !desktop.bridge.switching) await sleep(10);
+      assert.equal(desktop.bridge.switching, true, "restart holds the mutation lock");
+      assert.equal(desktop.bridge._mutationKind, "restart");
+
+      const p2 = await api(desktop, "/api/engine/restart", {});
+      assert.equal(p2.status, 409, JSON.stringify(p2.data));
+      assert.match(p2.data.error, /engine restart is in progress/i);
+      const ns = await api(desktop, "/api/session/new", {});
+      assert.equal(ns.status, 409, JSON.stringify(ns.data));
+      assert.match(ns.data.error, /engine restart is in progress/i);
+      const q = await api(desktop, "/api/query", { text: "during restart" });
+      assert.equal(q.status, 409, JSON.stringify(q.data));
+      assert.match(q.data.error, /engine restart is in progress/i);
+      await assert.rejects(() => desktop.bridge.restart(), /engine restart is in progress/i);
+
+      const first = await p1;
+      assert.equal(first.status, 200, JSON.stringify(first.data));
+      assert.equal(first.data.snapshot.sessionId, firstSession, "restart resumes the same session");
+      assert.equal(startCalls, 1, "only the first restart ran; concurrent ones were rejected");
+      assert.equal(desktop.bridge.switching, false, "lock released after restart");
+      assert.equal(desktop.bridge._mutationKind, null);
+
+      // Usable again after the lock is released.
+      const from = desktop.bridge.events.length;
+      const q2 = await api(desktop, "/api/query", { text: "after restart lock" });
+      assert.equal(q2.status, 200);
+      const done = await desktop.bridge.waitFor((e) => e.type === "done" && e.id === q2.data.id, { from, timeoutMs: 60_000, label: "post-restart-lock done" });
+      assert.equal(done.text, "protocol-ok");
+    } finally {
+      desktop.bridge.start = origStart;
+    }
+  } finally {
+    try { await desktop?.close(); } catch { /* cleanup */ }
+    cleanupDir(root);
+  }
 });
